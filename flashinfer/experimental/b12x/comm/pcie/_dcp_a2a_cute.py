@@ -93,8 +93,8 @@ def _ld_cg_f32(addr: Int64, *, loc=None, ip=None) -> Float32:
             T.f32(),
             [Int64(addr).ir_value(loc=loc, ip=ip)],
             "ld.global.cg.f32 $0, [$1];",
-            "=f,l",
-            has_side_effects=False,
+            "=f,l,~{memory}",
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -1439,7 +1439,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
 
             lane_lse = Float32(float("-inf"))
             if lane < Int32(self._world_size):
-                lane_lse = ld_generic_f32(lane_lse_base + source_row * Int64(4))
+                lane_lse = _ld_cg_f32(lane_lse_base + source_row * Int64(4))
                 if not cute.math.isfinite(lane_lse):
                     lane_lse = Float32(float("-inf"))
 
@@ -1525,7 +1525,7 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 for source_index in cutlass.range_constexpr(self._world_size):
                     normalized_weight = weights[source_index] * inv_weight_sum
                     if normalized_weight != Float32(0.0):
-                        words = _ld_generic_v4_u32(source_addresses[source_index])
+                        words = ld_global_cg_v4_u32(source_addresses[source_index])
                         for pair in cutlass.range_constexpr(4):
                             lo, hi = self._unpack_pair(words[pair])
                             accum[pair * 2] = _fma_rn_f32(
@@ -3112,7 +3112,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            45,
+            46,
             cache_key,
             labels=(
                 "world_size",

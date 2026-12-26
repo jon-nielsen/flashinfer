@@ -28,6 +28,7 @@ from b12x._lib.utils.device import (
 )
 from b12x._lib.utils.pointers import make_ptr
 from ._cute_intrinsics import pack_f32x2_to_bf16x2, unpack_bf16x2
+from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._island_rs_cute import (
     MAX_BLOCKS,
     _ACTIVE_EPOCH_OFFSET,
@@ -43,7 +44,6 @@ from ._island_rs_cute import (
     _atom_acqrel_gpu_add_u32,
     _atomic_add_global_u32,
     _div_full_f32,
-    _fence_sc_sys,
     _flag_address,
     _fma_rn_f32,
     _island_v4_allpush_to_final,
@@ -54,8 +54,8 @@ from ._island_rs_cute import (
     _pack_payload_words,
     _pair_tree_dot_fma_f32,
     _store_relaxed_gpu_u32,
-    _store_relaxed_sys_u32,
     _store_release_gpu_u32,
+    _store_release_sys_u32,
     _triton_rsqrt_7168,
     _wait_nosleep,
 )
@@ -267,9 +267,9 @@ class _IslandV4Mix7168Launch:
         tidx: Int32,
         tag: Uint32,
     ):
+        _fence_acq_rel_sys()
         cute.arch.barrier()
         if tidx == Int32(0):
-            _fence_sc_sys()
             for d in cutlass.range_constexpr(1, 4):
                 peer = (
                     ((self._island ^ d) * 4 + self._lane)
@@ -277,7 +277,7 @@ class _IslandV4Mix7168Launch:
                     else (self._island * 4 + (self._lane ^ d))
                 )
                 sender = self._island if cutlass.const_expr(cross) else self._lane
-                _store_relaxed_sys_u32(
+                _store_release_sys_u32(
                     _flag_address(Int64(slabs[peer].toint()), region, bidx, Int32(sender)),
                     tag,
                 )
@@ -285,6 +285,7 @@ class _IslandV4Mix7168Launch:
                 w = (self._island ^ d) if cutlass.const_expr(cross) else (self._lane ^ d)
                 _wait_nosleep(_flag_address(self_base, region, bidx, Int32(w)), tag)
         cute.arch.barrier()
+        _fence_acquire_sys()
 
     @cute.jit
     def __call__(
@@ -770,7 +771,7 @@ def get_island_mix7168_launcher(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.island_v4_mix7168.bf16",
-            3,
+            4,
             (
                 int(rank),
                 int(rows),

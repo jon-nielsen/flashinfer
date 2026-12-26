@@ -40,12 +40,11 @@ from ._island_rs_cute import (
     _XS_ARRIVED,
     _accumulate_payload_words,
     _atomic_add_global_u32,
-    _fence_sc_sys,
+    _ld_cg_v4_u32,
     _load_acquire_sys_u32,
     _load_payload_words,
     _pack_payload_words,
     _store_payload_words,
-    _store_relaxed_sys_u32,
     _store_release_sys_u32,
     _wait_for,
     pack_f32x2_to_bf16x2,
@@ -85,11 +84,14 @@ class _Rendezvous:
             if lane == Int32(i):
                 dest = Int64(tx[i].toint())
                 source = Int64(rx[i].toint())
+        _fence_acq_rel_sys()
         if lane < Int32(self.peers):
             _store_release_sys_u32(dest, tag)
         cute.arch.barrier()
         if lane < Int32(self.peers):
             _wait_for(source, tag, 0)
+        cute.arch.barrier()
+        _fence_acquire_sys()
 
 
 class _AdvanceOwnerEpoch:
@@ -138,6 +140,7 @@ class _ReduceFour:
 
     @cute.kernel
     def kernel(self, inputs: tuple, out: cute.Pointer, words: Int64, blocks: Int32):
+        _fence_acquire_sys()
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         thread = Int64(bid) * Int64(self.threads) + Int64(tid)
@@ -156,7 +159,7 @@ class _ReduceFour:
                 base = i * Int64(4)
                 totals = (Float32(0),) * 8
                 for p in cutlass.range_constexpr(4):
-                    w = _load_payload_words(inputs[p], base, 4)
+                    w = _ld_cg_v4_u32(Int64(inputs[p].toint()) + base * Int64(4))
                     totals = _accumulate_payload_words(totals, w, 4)
                 packed = _pack_payload_words(totals, 4)
                 _store_payload_words(out, base, packed, 4)
@@ -170,6 +173,7 @@ class _ReduceFour:
                 hi += y
             out[i] = pack_f32x2_to_bf16x2(lo, hi)
             i += stride
+        _fence_acq_rel_sys()
 
 
 class _ReduceFourAndCross:
@@ -202,6 +206,7 @@ class _ReduceFourAndCross:
         words: Int64,
         blocks: Int32,
     ):
+        _fence_acquire_sys()
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         thread = Int64(bid) * Int64(self.threads) + Int64(tid)
@@ -224,7 +229,7 @@ class _ReduceFourAndCross:
                 base = i * Int64(4)
                 local_totals = (Float32(0),) * 8
                 for p in cutlass.range_constexpr(4):
-                    w = _load_payload_words(local_inputs[p], base, 4)
+                    w = _ld_cg_v4_u32(Int64(local_inputs[p].toint()) + base * Int64(4))
                     local_totals = _accumulate_payload_words(local_totals, w, 4)
                 local_packed = _pack_payload_words(local_totals, 4)
                 totals = (Float32(0),) * 8
@@ -232,7 +237,9 @@ class _ReduceFourAndCross:
                     if j == self.self_island:
                         totals = _accumulate_payload_words(totals, local_packed, 4)
                     else:
-                        w = _load_payload_words(cross_inputs[j], base, 4)
+                        w = _ld_cg_v4_u32(
+                            Int64(cross_inputs[j].toint()) + base * Int64(4)
+                        )
                         totals = _accumulate_payload_words(totals, w, 4)
                 packed = _pack_payload_words(totals, 4)
                 _store_payload_words(out, base, packed, 4)
@@ -253,6 +260,7 @@ class _ReduceFourAndCross:
                 thi += y
             out[i] = pack_f32x2_to_bf16x2(tlo, thi)
             i += stride
+        _fence_acq_rel_sys()
 
 
 def _coalesced_shard_spans(shard_indices):
@@ -295,6 +303,7 @@ class _LocalTransfer:
     def kernel(
         self, sources: tuple, destinations: tuple, lengths: tuple, blocks: Int32
     ):
+        _fence_acquire_sys()
         tid, _, _ = cute.arch.thread_idx()
         bid, peer, _ = cute.arch.block_idx()
         thread = Int64(bid) * Int64(self.threads) + Int64(tid)
@@ -310,13 +319,14 @@ class _LocalTransfer:
                 i = thread
                 if aligned:
                     while 4 * i + 3 < words:
-                        values = _load_payload_words(src, 4 * i, 4)
+                        values = _ld_cg_v4_u32(Int64(src.toint()) + 4 * i * Int64(4))
                         _store_payload_words(dst, 4 * i, values, 4)
                         i += stride
                     i = (words // 4) * 4 + thread
                 while i < words:
                     dst[i] = src[i]
                     i += stride
+        _fence_acq_rel_sys()
 
 
 class _A2APackLocalPush:
@@ -397,6 +407,7 @@ class _A2APackLocalPush:
                         ) * c_words + col
                         dst[dst_idx] = src[src_idx]
                         idx += stride
+        _fence_acq_rel_sys()
 
 
 class _A2A4x4Bulk:
@@ -683,7 +694,7 @@ def get_packet_programs(rank, threads, device_index):
     del device_index  # Keep device-local program handles distinct in the process cache.
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -691,7 +702,7 @@ def get_packet_programs(rank, threads, device_index):
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -699,7 +710,7 @@ def get_packet_programs(rank, threads, device_index):
         (ptr,) * 3,
     )
     reduce = _compile(
-        "comm.pcie.island_ce.reduce4_v2",
+        "comm.pcie.island_ce.reduce4_v3",
         (threads,),
         _ReduceFour(threads),
         (ptr,) * 4,
@@ -720,7 +731,7 @@ def get_packet_programs(rank, threads, device_index):
     cross = tuple(rank ^ (d * 4) for d in (1, 2, 3))
 
     reduce_final = _compile(
-        "comm.pcie.island_ce.reduce4_cross_v1",
+        "comm.pcie.island_ce.reduce4_cross_v2",
         (threads, island),
         _ReduceFourAndCross(threads, island),
         (ptr,) * 4,
@@ -735,7 +746,7 @@ def get_packet_programs(rank, threads, device_index):
         tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
     )
     transfer = _compile(
-        "comm.pcie.hybrid.local_transfer",
+        "comm.pcie.hybrid.local_transfer_v2",
         (3, threads),
         _LocalTransfer(3, threads),
         (ptr,) * 3,
@@ -1104,7 +1115,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         raise ValueError(f"unsupported island reduce_scatter transport {transport!r}")
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -1112,7 +1123,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -1121,7 +1132,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
     )
     cross_threads = 512 if transport == "ce_local" else threads
     reduce = _compile(
-        "comm.pcie.island_ce.reduce4_v2",
+        "comm.pcie.island_ce.reduce4_v3",
         (cross_threads,),
         _ReduceFour(cross_threads),
         (ptr,) * 4,
@@ -1141,7 +1152,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         None
         if transport == "ce_local"
         else _compile(
-            "comm.pcie.hybrid.local_transfer",
+            "comm.pcie.hybrid.local_transfer_v2",
             (3, threads),
             _LocalTransfer(3, threads),
             (ptr,) * 3,
@@ -1156,7 +1167,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
     )
     reduce_final = _compile(
-        "comm.pcie.island_ce.reduce4_cross_v1",
+        "comm.pcie.island_ce.reduce4_cross_v2",
         (threads, island),
         _ReduceFourAndCross(threads, island),
         (ptr,) * 4,
@@ -1429,7 +1440,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         raise ValueError(f"unsupported island all_gather transport {transport!r}")
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -1437,7 +1448,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -1454,7 +1465,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
     )
     if transport == "ce_local":
         transfer = _compile(
-            "comm.pcie.hybrid.local_transfer",
+            "comm.pcie.hybrid.local_transfer_v2",
             (1, 512),
             _LocalTransfer(1, 512),
             (ptr,),
@@ -1464,7 +1475,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         )
     else:
         transfer = _compile(
-            "comm.pcie.hybrid.local_transfer",
+            "comm.pcie.hybrid.local_transfer_v2",
             (3, threads),
             _LocalTransfer(3, threads),
             (ptr,) * 3,
@@ -1699,7 +1710,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
     del device_index
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -1707,7 +1718,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v2",
+        "comm.pcie.island_ce.parallel_rendezvous_v3",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -1723,7 +1734,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         Int32(1),
     )
     pack_local = _compile(
-        "comm.pcie.hybrid.a2a_pack_local_push",
+        "comm.pcie.hybrid.a2a_pack_local_push_v2",
         (threads,),
         _A2APackLocalPush(threads),
         ptr,

@@ -36,7 +36,7 @@ _PAD_KEY = 0x007FFFFF  # ordered(-infinity)
 _WRAP_MASK = 31  # 32 generations x 64 rows = 2048 signal records
 _WRAP_SHIFT = 5
 _GEN_ROLLOVER = 0xFFFFFF80  # divisible by 32 and 64
-_SPEC_VERSION = 2
+_SPEC_VERSION = 3
 
 
 # ---------------------------------------------------------------------------
@@ -588,12 +588,42 @@ def _ld_relaxed_gpu_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def _fence_acq_rel_sys(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acq_rel.sys;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _fence_acquire_sys(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [],
+        "fence.acquire.sys;",
+        "~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _ld_cg_u64(addr: Int64, *, loc=None, ip=None) -> Uint64:
     return Uint64(
         llvm.inline_asm(
             T.i64(),
             [Int64(addr).ir_value(loc=loc, ip=ip)],
-            "ld.global.cg.u64 $0, [$1];",
+            "ld.global.cv.u64 $0, [$1];",
             "=l,l,~{memory}",
             has_side_effects=True,
             is_align_stack=False,
@@ -1049,6 +1079,7 @@ class InterleavedTopKSlotsLaunch:
                     local_stage_addr + Int64(K + tid) * Int64(8),
                     tk_min,
                 )
+            _fence_acq_rel_sys()
             cute.arch.sync_threads()
 
         above = Int32(scalars_i32[Int32(1)])
@@ -1124,6 +1155,7 @@ class InterleavedTopKSlotsLaunch:
                 received = self._receive_sys(header_addr + my_mbox * Int64(4), gen)
                 peer_counts[tid] = _unpack_u64_lo(received)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
         # Compute either short-row tie quota or exact distributed boundary threshold.
         threshold = Uint64(0)
@@ -1207,8 +1239,9 @@ class InterleavedTopKSlotsLaunch:
                 cur = Int32(first_arr[tid])
                 end = Int32(stop_arr[tid])
                 while cur < end:
-                    peer_for_block[off] = tid
-                    local_block[off] = cur
+                    if off < Int32(2 * self._world):
+                        peer_for_block[off] = tid
+                        local_block[off] = cur
                     cur = cur + Int32(1)
                     off = off + Int32(1)
             cute.arch.sync_threads()

@@ -25,7 +25,6 @@ from ._cute_intrinsics import (
     sync_threads_after_u32,
 )
 from ._island_rs_cute import (
-    _fence_sc_sys,
     _load_acquire_sys_u32,
 )
 from ._dcp_a2a_cute import (
@@ -46,7 +45,9 @@ from ._dcp_a2a_cute import (
 from ._dcp_cute_common import (
     _FLAG_STRIDE,
     _MAX_RANKS,
-    _store_relaxed_sys_u32,
+    _fence_acq_rel_sys,
+    _fence_acquire_sys,
+    _store_release_sys_u32,
 )
 
 
@@ -100,10 +101,10 @@ class GatherRouterTopK(_DCPA2ABase):
 
     @cute.jit
     def _pair_barrier(self, signals, peer: cutlass.Constexpr[int], bidx, tid) -> None:
-        """Strict 1-to-1 single-peer barrier using single-leader fence and ld.acquire.sys."""
+        """Strict 1-to-1 single-peer barrier with all-warp BAR1 drain and acquire."""
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
-            _fence_sc_sys()
             self_signal = signals[self._rank]
             self_ptr = self_signal + Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
             value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
@@ -116,20 +117,21 @@ class GatherRouterTopK(_DCPA2ABase):
             )
             peer_index = common_index + Int64(self._rank * _FLAG_STRIDE)
             mine_index = common_index + Int64(peer * _FLAG_STRIDE)
-            _store_relaxed_sys_u32(signals[peer] + peer_index, value)
+            _store_release_sys_u32(signals[peer] + peer_index, value)
             mine_addr = Int64((self_signal + mine_index).toint())
             observed = _load_acquire_sys_u32(mine_addr)
             while observed != value:
                 observed = _load_acquire_sys_u32(mine_addr)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def _sw4_barrier(self, signals, bidx, tid) -> None:
-        """Intra-switch 4-GPU barrier using single-leader fence and ld.acquire.sys."""
+        """Intra-switch 4-GPU barrier with all-warp BAR1 drain and acquire."""
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         p0, p1, p2 = self._rank ^ 1, self._rank ^ 2, self._rank ^ 3
         if Int32(tid) == Int32(0):
-            _fence_sc_sys()
             self_sig = signals[self._rank]
             base_cnt = self_sig + Int64(bidx) * Int64(_MAX_RANKS)
 
@@ -140,7 +142,7 @@ class GatherRouterTopK(_DCPA2ABase):
                 (s0 * Int64(_MAX_BLOCKS) + Int64(bidx))
                 * Int64(_MAX_RANKS * _FLAG_STRIDE)
             )
-            _store_relaxed_sys_u32(
+            _store_release_sys_u32(
                 signals[p0] + ci0 + Int64(self._rank * _FLAG_STRIDE), g0
             )
 
@@ -151,7 +153,7 @@ class GatherRouterTopK(_DCPA2ABase):
                 (s1 * Int64(_MAX_BLOCKS) + Int64(bidx))
                 * Int64(_MAX_RANKS * _FLAG_STRIDE)
             )
-            _store_relaxed_sys_u32(
+            _store_release_sys_u32(
                 signals[p1] + ci1 + Int64(self._rank * _FLAG_STRIDE), g1
             )
 
@@ -162,7 +164,7 @@ class GatherRouterTopK(_DCPA2ABase):
                 (s2 * Int64(_MAX_BLOCKS) + Int64(bidx))
                 * Int64(_MAX_RANKS * _FLAG_STRIDE)
             )
-            _store_relaxed_sys_u32(
+            _store_release_sys_u32(
                 signals[p2] + ci2 + Int64(self._rank * _FLAG_STRIDE), g2
             )
 
@@ -179,13 +181,14 @@ class GatherRouterTopK(_DCPA2ABase):
             while o2 != g2:
                 o2 = _load_acquire_sys_u32(a2)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def _group3_barrier(self, signals, peers, bidx, tid) -> None:
-        """3-peer barrier (cross-switch or intra-switch) with single-leader fence."""
+        """3-peer barrier (cross-switch or intra-switch) with all-warp BAR1 drain and acquire."""
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
-            _fence_sc_sys()
             self_sig = signals[self._rank]
             base_cnt = self_sig + Int64(bidx) * Int64(_MAX_RANKS)
             g = [Uint32(0), Uint32(0), Uint32(0)]
@@ -199,7 +202,7 @@ class GatherRouterTopK(_DCPA2ABase):
                     (sl * Int64(_MAX_BLOCKS) + Int64(bidx))
                     * Int64(_MAX_RANKS * _FLAG_STRIDE)
                 )
-                _store_relaxed_sys_u32(
+                _store_release_sys_u32(
                     signals[p] + c + Int64(self._rank * _FLAG_STRIDE), gv
                 )
                 g[idx] = gv
@@ -211,6 +214,7 @@ class GatherRouterTopK(_DCPA2ABase):
                 while obs != g[idx]:
                     obs = _load_acquire_sys_u32(addr)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def __call__(
@@ -600,9 +604,9 @@ class GatherRouterTopKTP8(_DCPA2ABase):
 
     @cute.jit
     def _barrier_peers(self, signals, peers, bidx, tid):
+        _fence_acq_rel_sys()
         cute.arch.sync_threads()
         if Int32(tid) == Int32(0):
-            _fence_sc_sys()
             self_sig = signals[self._rank]
             base_cnt = self_sig + Int64(bidx) * Int64(_MAX_RANKS)
             for i in cutlass.range_constexpr(len(peers)):
@@ -614,7 +618,7 @@ class GatherRouterTopKTP8(_DCPA2ABase):
                     (slot * Int64(_MAX_BLOCKS) + Int64(bidx))
                     * Int64(_MAX_RANKS * _FLAG_STRIDE)
                 )
-                _store_relaxed_sys_u32(
+                _store_release_sys_u32(
                     signals[p] + ci + Int64(self._rank * _FLAG_STRIDE), g
                 )
             for i in cutlass.range_constexpr(len(peers)):
@@ -630,6 +634,7 @@ class GatherRouterTopKTP8(_DCPA2ABase):
                 while obs != g:
                     obs = _load_acquire_sys_u32(addr)
         cute.arch.sync_threads()
+        _fence_acquire_sys()
 
     @cute.jit
     def __call__(
@@ -951,7 +956,7 @@ def compile_row_route_tp8(rank, device_slot_selection, rows=4):
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.row_gather_kimi_topk_tp8",
-            2,
+            3,
             (rank, device_slot_selection, rows, launch._mode),
             labels=("rank", "device_slot_selection", "rows", "mode"),
         ),
@@ -1001,7 +1006,7 @@ def compile_row_route(rank, device_slot_selection, rows=4):
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.row_gather_kimi_topk",
-            13,
+            14,
             (rank, device_slot_selection, rows),
             labels=("rank", "device_slot_selection", "rows"),
         ),
@@ -1053,7 +1058,7 @@ def compile_single_row_route(rank, device_slot_selection):
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.row_gather_kimi_topk",
-            14,
+            15,
             (rank, device_slot_selection, 1, False),
             labels=("rank", "device_slot_selection", "rows", "write_logits"),
         ),

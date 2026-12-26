@@ -4250,7 +4250,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 14, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 15, cache_key),
     )
 
     def run(
@@ -4420,7 +4420,7 @@ def _get_trimmed_oneshot_launcher_cached(
         1,
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_trimmed", 1, cache_key
+            "comm.pcie.oneshot_trimmed", 2, cache_key
         ),
     )
 
@@ -4847,7 +4847,7 @@ def _get_fused_oneshot_launcher_cached(
         _dummy(cutlass.Uint32, 4),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.oneshot_fused_rmsnorm", 14, cache_key
+            "comm.pcie.oneshot_fused_rmsnorm", 15, cache_key
         ),
     )
 

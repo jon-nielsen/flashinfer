@@ -23,8 +23,8 @@ FINAL_READY = tl.constexpr(_AG_ARRIVED)
 
 @triton.jit
 def _signal_peers(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
-    # A scalar Triton instruction is issued by the whole CTA. Exactly three
-    # hardware lanes must perform the system fence and peer handshake.
+    # All warps drain BAR1 writes before leaders release flags, and all warps
+    # acquire system scope after peers arrive.
     tl.inline_asm_elementwise(
         asm="""{
           .reg .pred sel,pending;
@@ -32,6 +32,8 @@ def _signal_peers(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
           .reg .s32 diff;
           .reg .u64 to,from,region;
           mov.u32 $0,0; cvt.u64.u32 region,$9;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ge.u32 sel,t,4;
           @sel bra DONE;
@@ -47,13 +49,14 @@ def _signal_peers(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
           mad.lo.u32 o,$6,4,t;
           mad.wide.u32 from,o,128,$5;
           add.u64 from,from,region;
-          fence.sc.sys;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending nanosleep.u32 24;
           @pending bra AGAIN;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,r",
         args=[p0, p1, p2, p3, own, row, gen, peer_id, region],
@@ -73,6 +76,8 @@ def _signal_one_peer(peer_ptr, own, row, gen, self_id, peer_id, region: tl.const
           .reg .s32 diff;
           .reg .u64 to,from,region;
           mov.u32 $0,0; cvt.u64.u32 region,$7;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
@@ -82,13 +87,14 @@ def _signal_one_peer(peer_ptr, own, row, gen, self_id, peer_id, region: tl.const
           mad.lo.u32 o,$3,4,$6;
           mad.wide.u32 from,o,128,$2;
           add.u64 from,from,region;
-          fence.sc.sys;
-          st.relaxed.sys.global.u32 [to],$4;
+          st.release.sys.global.u32 [to],$4;
           AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
           @pending nanosleep.u32 24;
           @pending bra AGAIN;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,r,r,r,r,r",
         args=[peer_ptr, own, row, gen, self_id, peer_id, region],
@@ -133,12 +139,13 @@ def _grid_pair_sync(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$2,$7;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$3;
           @!is_last bra WAIT_REL;
@@ -157,6 +164,8 @@ def _grid_pair_sync(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,r,r,l,l,l",
         args=[
@@ -195,12 +204,13 @@ def _grid_peers_sync(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$5,$9;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$6;
           @!is_last bra WAIT_REL;
@@ -244,6 +254,8 @@ def _grid_peers_sync(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,l,l,l,l,l,l",
         args=[
@@ -270,7 +282,7 @@ def _grid_peers_sync(
 
 @triton.jit
 def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.constexpr):
-    """Per-CTA 3-peer barrier with tight acquire spin (lowest latency for small rows)."""
+    """Per-CTA 3-peer barrier with all-warp BAR1 drain and tight acquire spin."""
     tl.inline_asm_elementwise(
         asm="""{
           .reg .pred sel,pending;
@@ -278,6 +290,8 @@ def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.con
           .reg .s32 diff;
           .reg .u64 to,from,region;
           mov.u32 $0,0; cvt.u64.u32 region,$9;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ge.u32 sel,t,4;
           @sel bra DONE;
@@ -293,12 +307,13 @@ def _signal_peers_nosleep(p0, p1, p2, p3, own, row, gen, peer_id, region: tl.con
           mad.lo.u32 o,$6,4,t;
           mad.wide.u32 from,o,128,$5;
           add.u64 from,from,region;
-          fence.sc.sys;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           AGAIN: ld.acquire.sys.global.u32 seen,[from]; sub.s32 diff,seen,$7;
           setp.lt.s32 pending,diff,0;
           @pending bra AGAIN;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,r",
         args=[p0, p1, p2, p3, own, row, gen, peer_id, region],
@@ -327,19 +342,20 @@ def _grid_pair_sync_fast(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$2,$7;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$3;
           @!is_last bra WAIT_REL;
           st.relaxed.gpu.global.u32 [arr],0;
           add.u64 to,$1,$5;
           add.u64 from,$2,$6;
-          st.relaxed.sys.global.u32 [to],$4;
+          st.release.sys.global.u32 [to],$4;
           AGAIN_PEER: ld.acquire.sys.global.u32 seen,[from];
           sub.s32 diff,seen,$4;
           setp.lt.s32 pending,diff,0;
@@ -351,6 +367,8 @@ def _grid_pair_sync_fast(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,r,r,l,l,l",
         args=[
@@ -389,12 +407,13 @@ def _grid_peers_sync_fast(
           .reg .s32 diff;
           .reg .u64 arr,rel,to,from;
           mov.u32 $0,0;
+          fence.acq_rel.sys;
+          bar.sync 0;
           mov.u32 t,%tid.x;
           setp.ne.u32 sel,t,0;
           @sel bra DONE;
           add.u64 arr,$5,$9;
           add.u64 rel,arr,4;
-          fence.sc.sys;
           atom.acq_rel.gpu.global.add.u32 old,[arr],1;
           setp.eq.u32 is_last,old,$6;
           @!is_last bra WAIT_REL;
@@ -402,19 +421,19 @@ def _grid_peers_sync_fast(
           setp.eq.u32 skip,$8,0;
           @skip bra P1;
           add.u64 to,$1,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           P1: setp.eq.u32 skip,$8,1;
           @skip bra P2;
           add.u64 to,$2,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           P2: setp.eq.u32 skip,$8,2;
           @skip bra P3;
           add.u64 to,$3,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           P3: setp.eq.u32 skip,$8,3;
           @skip bra W0;
           add.u64 to,$4,$10;
-          st.relaxed.sys.global.u32 [to],$7;
+          st.release.sys.global.u32 [to],$7;
           W0: setp.eq.u32 skip,$8,0;
           @skip bra W1;
           add.u64 from,$5,$11;
@@ -438,6 +457,8 @@ def _grid_peers_sync_fast(
           setp.lt.s32 pending,diff,0;
           @pending bra WAIT_REL;
           DONE:
+          bar.sync 0;
+          fence.acquire.sys;
         }""",
         constraints="=r,l,l,l,l,l,r,r,r,l,l,l,l,l,l",
         args=[
@@ -562,10 +583,10 @@ def _make_sum_four_rot(island, load_mod="nc"):
     return "\n".join(lines)
 
 
-SUM4_ROT_NC_0 = tl.constexpr(_make_sum_four_rot(0, "nc"))
-SUM4_ROT_NC_1 = tl.constexpr(_make_sum_four_rot(1, "nc"))
-SUM4_ROT_NC_2 = tl.constexpr(_make_sum_four_rot(2, "nc"))
-SUM4_ROT_NC_3 = tl.constexpr(_make_sum_four_rot(3, "nc"))
+SUM4_ROT_NC_0 = tl.constexpr(_make_sum_four_rot(0, "cv"))
+SUM4_ROT_NC_1 = tl.constexpr(_make_sum_four_rot(1, "cv"))
+SUM4_ROT_NC_2 = tl.constexpr(_make_sum_four_rot(2, "cv"))
+SUM4_ROT_NC_3 = tl.constexpr(_make_sum_four_rot(3, "cv"))
 
 
 @triton.jit
