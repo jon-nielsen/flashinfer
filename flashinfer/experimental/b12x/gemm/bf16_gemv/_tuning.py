@@ -510,6 +510,7 @@ def default_config(query, device):
             sm_count is not None
             and sm_count >= 96
             and n_blocks < sm_count // 2
+            and weight_bytes >= (1 << 20)
             and any(sk > 1 for sk in tc_splits)
         ):
             dram_floor = (
@@ -580,6 +581,13 @@ def default_config(query, device):
                 )
         if query.max_rows > 8:
             return GemvConfig(backend="tc", split_k=tc_splits[0])
+        if (
+            not sm121
+            and sm_count is not None
+            and sm_count >= 128
+            and weight_bytes <= (16 << 20)
+        ):
+            return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 1))
     if wide_lm_no_torch:
         if query.in_features % 128 == 0:
             opt_tile = (

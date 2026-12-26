@@ -120,7 +120,7 @@ def test_phased_gather_inlines_own_shard_and_uses_cg_receive() -> None:
 
     compile_src = inspect.getsource(runtime_gather.compile_selected_gather)
     assert '"comm.pcie.selected_gather",' in compile_src
-    assert "\n            25,\n" in compile_src
+    assert "\n            27,\n" in compile_src
 
 
 def test_varlen_ring_kernel_has_zero_byte_fast_path_and_active_cta_scaling() -> None:

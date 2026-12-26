@@ -225,7 +225,13 @@ class W4A16FusedMoeKernel:
         self.split_fused_sum = bool(split_fused_sum)
         self.use_pdl = bool(use_pdl and self.split_noncoop_tiles)
         self.small_m_splitk = (not self.split_noncoop_tiles) and (
-            (weight_layout in _COMPACT_BLOCK_LAYOUTS and moe_block_size == 8)
+            (
+                moe_block_size == 8
+                and (
+                    weight_layout in _COMPACT_BLOCK_LAYOUTS
+                    or (weight_layout == "packed" and scale_format == "e8m0_k32")
+                )
+            )
             or _w4a16_small_m_splitk_enabled()
         )
         if self.split_noncoop_tiles:

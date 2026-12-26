@@ -504,7 +504,13 @@ class W4A16GemmKernel:
         # so decode-heavy small-M phases spread each mn-tile's K range across
         # multiple CTAs (existing tail scheduling plus cross-CTA finalize).
         self.small_m_splitk = (not bool(schedule_whole_tiles)) and (
-            (weight_layout in _COMPACT_BLOCK_LAYOUTS and moe_block_size == 8)
+            (
+                moe_block_size == 8
+                and (
+                    weight_layout in _COMPACT_BLOCK_LAYOUTS
+                    or (weight_layout == "packed" and scale_format == "e8m0_k32")
+                )
+            )
             or _w4a16_small_m_splitk_enabled()
         )
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"

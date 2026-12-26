@@ -168,12 +168,22 @@ class PCIeIslandRSAllReduce:
         )
         quarter_bytes = self.quarter_capacity * 4
         vector_bytes = quarter_bytes * _ISLAND_SIZE
+        from ._island_ro_cute import ro_region_bytes, ro_slot_bytes_for_capacity
+        from ._island_ws_cute import ws_region_bytes, ws_slot_bytes_for_capacity
+
         self.stage_offset = _align_up(HEADER_BYTES)
         self.part_offset = _align_up(self.stage_offset + 2 * vector_bytes)
         self.final_offset = _align_up(self.part_offset + 2 * quarter_bytes)
-        self.slab_bytes = _align_up(
-            self.final_offset + 2 * vector_bytes
-        ) + copy_scratch_bytes(self.quarter_capacity)
+        self.ro_offset = _align_up(
+            _align_up(self.final_offset + 2 * vector_bytes)
+            + copy_scratch_bytes(self.quarter_capacity)
+        )
+        self.ro_slot_bytes = ro_slot_bytes_for_capacity(self.quarter_capacity)
+        self.ws_offset = _align_up(
+            self.ro_offset + ro_region_bytes(self.quarter_capacity)
+        )
+        self.ws_slot_bytes = ws_slot_bytes_for_capacity(self.quarter_capacity)
+        self.slab_bytes = self.ws_offset + ws_region_bytes(self.quarter_capacity)
 
         self._ipc = CudaRTLibrary() if ipc is None else ipc
         self._ipc.cudaSetDevice(self.device.index or 0)
@@ -489,6 +499,19 @@ class PCIeIslandRSAllReduce:
 
     def _run_prepared(self, launcher, inp, out, blocks, stream, *, active_blocks=None):
         """Invoke an already-prepared native launcher after caller validation."""
+        if getattr(launcher, "_is_island_ro_allreduce", False):
+            with torch.cuda.device(self.device):
+                launcher(
+                    self._slab_ptrs,
+                    inp.data_ptr(),
+                    out.data_ptr(),
+                    self.ro_offset,
+                    self.ro_slot_bytes,
+                    inp.numel(),
+                    stream=stream,
+                    active_blocks=blocks if active_blocks is None else active_blocks,
+                )
+            return out
         records = self._group_timing_records
         with torch.cuda.device(self.device):
             launcher(

@@ -1641,7 +1641,14 @@ def _w4a16_fused_persistent_grid_x(
     eff_sms = effective_cooperative_sms(None, reserve_sms, available_sms=int(sms))
     cap = eff_sms * int(fused.blocks_per_sm)
     if (
-        fused.weight_layout in _COMPACT_BLOCK_LAYOUTS and fused.moe_block_size == 8
+        fused.moe_block_size == 8
+        and (
+            fused.weight_layout in _COMPACT_BLOCK_LAYOUTS
+            or (
+                fused.weight_layout == "packed"
+                and getattr(fused, "scale_format", "") == "e8m0_k32"
+            )
+        )
     ) or _w4a16_small_m_splitk_enabled():
         # Stripe split-K wants the full persistent grid: each small-M FC1
         # column's K range is fanned across many CTAs, so right-sizing the

@@ -3439,7 +3439,7 @@ def _get_compiled_all_gather_pair(
     load_batch: int = 1,
 ) -> Callable:
     """Compile and retain one paired all-gather launcher specialization."""
-    launch = _AllGatherPairLaunch(
+    key = _pair_launcher_key(
         world_size,
         rank,
         threads,
@@ -3448,7 +3448,22 @@ def _get_compiled_all_gather_pair(
         row_blocks,
         load_batch,
     )
-    key = _pair_launcher_key(
+    if (
+        int(world_size) == 16
+        and bool(kimi_topk)
+        and int(threads) == 512
+        and int(row_blocks) == 1
+        and int(load_batch) == 1
+    ):
+        from ._kimi_route_cute import compile_single_row_route
+
+        raise_if_kernel_resolution_frozen(
+            "cute.compile", target=compile_single_row_route, cache_key=key
+        )
+        run = compile_single_row_route(int(rank), bool(device_slot_selection))
+        _PREPARED_PAIR_LAUNCHERS.add(key)
+        return run
+    launch = _AllGatherPairLaunch(
         world_size,
         rank,
         threads,

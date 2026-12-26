@@ -826,7 +826,7 @@ def _w4a16_small_m_occupancy_eligible(
         return (
             select_route_block_size_m(query.num_tokens, query.top_k, route_experts) == 8
         )
-    if query.source_format != "modelopt_nvfp4":
+    if query.source_format not in ("modelopt_nvfp4", "fp4_e8m0_k32"):
         return False
     # Exclude only plans fixed to A4 prefill; hybrid plans (a4_prefill=None)
     # still compile W4A16 small-M decode kernels with small_m_occupancy.
@@ -841,7 +841,7 @@ def _w4a16_small_m_occupancy_eligible(
     )
     if layout != "packed":
         return False
-    if query.w4a16_scale_format not in (None, "e4m3_k16"):
+    if query.w4a16_scale_format not in (None, "e4m3_k16", "e8m0_k32"):
         return False
     block = (
         config.w4a16_block_size_m
@@ -2300,11 +2300,19 @@ def _csf_default_config(query, config, device):
             else (32 if query.quant_mode == "w4a8_mx" else 16)
         )
     )
+    sm120_w4a16_expanded = (
+        device is not None
+        and device.compute_capability == (12, 0)
+        and query.source_format == "fp4_e8m0_k32"
+        and config.backend == "w4a16"
+        and not a4_active
+    )
     result = replace(
         config,
         csf_inline_scales=bool(
             not prefill_full_inline_suppressed
             and not sm120_small_expert_expanded
+            and not sm120_w4a16_expanded
             and _csf_inline_eligible(query, config)
             and query.num_tokens >= min_tokens
             and query.routed_rows <= max_rows_per_expert * query.num_experts
@@ -2656,6 +2664,14 @@ def _default_config(
                 config = replace(config, w4a16_small_m_occupancy=pinned_occ)
         elif (
             device is not None
+            and device.compute_capability == (12, 0)
+            and query.source_format == "fp4_e8m0_k32"
+            and query.num_tokens <= 8
+            and _w4a16_small_m_occupancy_eligible(query, config)
+        ):
+            config = replace(config, w4a16_small_m_occupancy=2)
+        elif (
+            device is not None
             and device.compute_capability == (12, 1)
             and _w4a16_small_m_occupancy_eligible(query, config)
         ):
@@ -2688,6 +2704,77 @@ def _default_config(
                 )
                 if sm121_csf_occ2 or sm121_narrow_occ2:
                     config = replace(config, w4a16_small_m_occupancy=2)
+        if (
+            device is not None
+            and device.compute_capability == (12, 0)
+            and query.source_format == "fp4_e8m0_k32"
+            and not _w4a16_a4_prefill_active(query)
+            and config.w4a16_route_mode == "packed"
+            and query.num_tokens > 16
+            and query.intermediate_size <= 256
+            and query.w4a16_block_size_m is None
+            and config.w4a16_tile_config is None
+            and config.w4a16_block_size_m is None
+            and config.w4a16_pipeline_stages is None
+        ):
+            from b12x.moe._shared.kernels.w4a16.host import (
+                select_route_block_size_m,
+            )
+
+            route_experts = query.route_num_experts or query.num_experts
+            if (
+                select_route_block_size_m(
+                    query.num_tokens, query.top_k, route_experts
+                )
+                == 64
+            ):
+                from b12x.moe._shared.kernels.activations import (
+                    moe_activation_w1_rows,
+                )
+                from b12x.moe._shared.kernels.w4a16.kernel.config import (
+                    _DEFAULT_MAX_SHARED_MEM,
+                    _candidate_tile_fits,
+                )
+
+                fc1_n = moe_activation_w1_rows(
+                    query.activation, query.intermediate_size
+                )
+                for cand_tile in ((128, 128, 64, 256), (64, 128, 64, 128)):
+                    fc1_k, fc1_tn, fc2_k, fc2_tn = cand_tile
+                    if _candidate_tile_fits(
+                        problem_n=fc1_n,
+                        problem_k=query.hidden_size,
+                        cta_m_blocks=3,
+                        tile_n=fc1_tn,
+                        tile_k=fc1_k,
+                        cta_threads=fc1_tn * fc1_k // 64,
+                        max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+                        weight_layout="packed",
+                        scale_format="e8m0_k32",
+                        uses_m_block_8=False,
+                        pipeline_stages=4,
+                        small_m_occupancy=config.w4a16_small_m_occupancy,
+                    ) and _candidate_tile_fits(
+                        problem_n=query.hidden_size,
+                        problem_k=query.intermediate_size,
+                        cta_m_blocks=3,
+                        tile_n=fc2_tn,
+                        tile_k=fc2_k,
+                        cta_threads=fc2_tn * fc2_k // 64,
+                        max_shared_mem=_DEFAULT_MAX_SHARED_MEM - 512,
+                        weight_layout="packed",
+                        scale_format="e8m0_k32",
+                        uses_m_block_8=False,
+                        pipeline_stages=4,
+                        small_m_occupancy=config.w4a16_small_m_occupancy,
+                    ):
+                        config = replace(
+                            config,
+                            w4a16_tile_config=cand_tile,
+                            w4a16_block_size_m=48,
+                            w4a16_pipeline_stages=4,
+                        )
+                        break
         if (
             device is not None
             and device.compute_capability == (12, 1)

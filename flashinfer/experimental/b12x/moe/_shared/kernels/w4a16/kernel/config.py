@@ -94,9 +94,9 @@ def _w4a16_small_m_double_occupancy(
     not dense-routed, and packed NVFP4 (E4M3 K16) or native Trellis (E4M3 K32) weights."""
     if dense_route_fast_path:
         return False
-    supported_layout = (weight_layout == "packed" and scale_format == "e4m3_k16") or (
-        weight_layout == "trellis_t256" and scale_format == "e4m3_k32"
-    )
+    supported_layout = (
+        weight_layout == "packed" and scale_format in ("e4m3_k16", "e8m0_k32")
+    ) or (weight_layout == "trellis_t256" and scale_format == "e4m3_k32")
     return (
         uses_m_block_8
         and supported_layout
@@ -553,6 +553,7 @@ _W4A16_REGS_SM121 = {
 # upper bound).
 _SMALL_BATCH_TILE_CONFIGS = (
     (128, 128, 256),
+    (64, 256, 256),
     (64, 128, 128),
     (128, 64, 128),
 )
