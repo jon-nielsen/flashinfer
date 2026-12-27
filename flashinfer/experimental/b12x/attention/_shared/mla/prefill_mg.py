@@ -9,7 +9,7 @@ from global/L2.
 
 from __future__ import annotations
 
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, replace
 import threading
 import weakref
@@ -34,6 +34,7 @@ from b12x._lib.compiler import (
 )
 from b12x._lib.compiler import launch as b12x_launch, run_compiled
 from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.intrinsics.fp8 import load_b_fp8_perm
 from b12x._lib.intrinsics.atomics import (
@@ -16474,7 +16475,7 @@ def _sparse_mla_prefill_mg_flat_launch(
         if fuse_mxfp8_out
         else 64,
     )
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = current_cuda_stream(q.device)
     if fuse_mxfp8_wo:
         pos_cute_dtype = (
             cutlass.Int64 if positions_t.dtype == torch.int64 else cutlass.Int32
@@ -16773,10 +16774,22 @@ def _sparse_mla_prefill_mg_flat_launch(
             raise ValueError(
                 "SM120 sparse MLA MG replay extra-KV cache presence differs from prepared plan"
             )
-        return run_compiled(prepared_program, args)
-    compiled = b12x_launch(
-        entry, compile_spec=compile_spec, compile_args=args, runtime_args=args
+        dev_ctx = (
+            torch.cuda.device(q.device)
+            if q.is_cuda and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with dev_ctx:
+            return run_compiled(prepared_program, args)
+    dev_ctx = (
+        torch.cuda.device(q.device)
+        if q.is_cuda and torch.cuda.is_available()
+        else nullcontext()
     )
+    with dev_ctx:
+        compiled = b12x_launch(
+            entry, compile_spec=compile_spec, compile_args=args, runtime_args=args
+        )
     if compile_only_launches_enabled():
         write_scale_rows = (
             True if not fuse_mxfp8_wo else (mxfp8_scale_rows_u8 is not None)

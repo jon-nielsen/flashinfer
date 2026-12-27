@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import RLock
 
@@ -323,7 +324,7 @@ def _launch(binding: Binding):
         Int32(binding.num_cache_blocks),
         Int64(binding.block_stride_records),
         Int64(binding.token_stride_records),
-        current_cuda_stream(),
+        current_cuda_stream(binding.logical_indices.device),
     )
     spec = KernelCompileSpec.from_fields(
         "attention.paged_sparse_index_remap",
@@ -339,8 +340,15 @@ def _compile(*, binding: Binding) -> object:
     with _LOCK:
         compiled = _CACHE.get(signature)
     if compiled is None:
-        entry, args, spec = _launch(binding)
-        compiled = compile_cute(entry, *args, compile_spec=spec)
+        target_dev = binding.logical_indices.device
+        dev_ctx = (
+            torch.cuda.device(target_dev)
+            if target_dev.type == "cuda" and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with dev_ctx:
+            entry, args, spec = _launch(binding)
+            compiled = compile_cute(entry, *args, compile_spec=spec)
         with _LOCK:
             _CACHE[signature] = compiled
     return compiled
@@ -358,8 +366,15 @@ class _PreparedRemapLauncher:
     def run(self, binding: Binding):
         if _signature(binding) != self.signature:
             raise ValueError("sparse index remap binding differs from preparation")
-        _, args, _ = _launch(binding)
-        run_compiled(self.compiled, args)
+        target_dev = binding.logical_indices.device
+        dev_ctx = (
+            torch.cuda.device(target_dev)
+            if target_dev.type == "cuda" and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with dev_ctx:
+            _, args, _ = _launch(binding)
+            run_compiled(self.compiled, args)
         return binding.physical_indices, binding.selected_counts
 
 

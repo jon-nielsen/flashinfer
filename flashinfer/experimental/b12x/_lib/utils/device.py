@@ -952,9 +952,13 @@ def effective_cooperative_sms(
 
 
 @torch._dynamo.disable
-def current_cuda_stream() -> cuda.CUstream:
+def current_cuda_stream(
+    device: torch.device | int | str | None = None,
+) -> cuda.CUstream:
     """Return the current Torch CUDA stream as a CUDA driver stream handle."""
-    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    if device is None or (isinstance(device, torch.device) and device.type != "cuda"):
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cuda.CUstream(torch.cuda.current_stream(device).cuda_stream)
 
 
 def cuda_stream_to_int(stream: object | None) -> int | None:
@@ -967,10 +971,13 @@ def cuda_stream_to_int(stream: object | None) -> int | None:
     return int(stream)
 
 
-def cuda_stream_from_int_or_current(stream_int: int | None) -> cuda.CUstream:
+def cuda_stream_from_int_or_current(
+    stream_int: int | None,
+    device: torch.device | int | str | None = None,
+) -> cuda.CUstream:
     """Use a supplied raw CUDA stream handle, or fall back to Torch's current stream."""
     if stream_int is None:
-        return current_cuda_stream()
+        return current_cuda_stream(device)
     return cuda.CUstream(int(stream_int))
 
 

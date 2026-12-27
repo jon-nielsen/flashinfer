@@ -28,6 +28,7 @@ Supports:
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from functools import lru_cache
 
 import cuda.bindings.driver as cuda
@@ -1558,7 +1559,7 @@ def bitmask_union_merge(
         _to_cute_tensor(rlen_arg, cutlass.Int32, leading_dim=1, assumed_align=4),
         Int32(b),
         Int32(u_max),
-        current_cuda_stream(),
+        current_cuda_stream(selected_indices.device),
     )
 
     cache_key = (
@@ -1605,12 +1606,18 @@ def bitmask_union_merge(
             "union_len",
         ),
     )
-    b12x_launch(
-        kernel,
-        compile_spec=spec,
-        compile_args=args,
-        runtime_args=args,
+    dev_ctx = (
+        torch.cuda.device(selected_indices.device)
+        if selected_indices.is_cuda and torch.cuda.is_available()
+        else nullcontext()
     )
+    with dev_ctx:
+        b12x_launch(
+            kernel,
+            compile_spec=spec,
+            compile_args=args,
+            runtime_args=args,
+        )
     return unique_keys, mask_bits, union_len
 
 

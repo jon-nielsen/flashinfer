@@ -252,7 +252,10 @@ def compile_cache_writer(payload, ordinal):
     from b12x.attention._shared.mla import kv_cache as writer
 
     device = torch.device("cuda", ordinal)
-    with FakeTensorMode(), compile_only_launches():
+    device_ctx = (
+        torch.cuda.device(device) if torch.cuda.is_available() else nullcontext()
+    )
+    with device_ctx, FakeTensorMode(), compile_only_launches():
 
         def empty(shape, dtype):
             return torch.empty(shape, dtype=dtype, device=device)
@@ -292,7 +295,10 @@ def compile_glm_nsa_cache_writer(payload, ordinal):
     from b12x.attention._shared.mla import kv_cache as writer
 
     device = torch.device("cuda", ordinal)
-    with FakeTensorMode(), compile_only_launches():
+    device_ctx = (
+        torch.cuda.device(device) if torch.cuda.is_available() else nullcontext()
+    )
+    with device_ctx, FakeTensorMode(), compile_only_launches():
 
         def empty(shape, dtype):
             return torch.empty(shape, dtype=dtype, device=device)
@@ -1129,39 +1135,46 @@ def plan(
     def materialize(selection, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
 
-        config = selection.config
-        state_layout = _layout_for_config(caps, config)
-        sm_count = resolve_active_sm_count(device)
-        compiled = compile_sparse_mla(
-            caps,
-            device.ordinal,
-            query.prefill_mg_enabled,
-            sm_count,
-            config.num_splits,
-            config.dsv4_heads_per_block,
-            query.glm_h8_native_env,
-            config.use_prefill_mg,
+        target_device = torch.device("cuda", device.ordinal)
+        device_ctx = (
+            torch.cuda.device(target_device)
+            if torch.cuda.is_available()
+            else nullcontext()
         )
-        load_programs(compiled)
-        split_arrive = None
-        if bool(getattr(compiled, "unified_fused_merge", False)):
-            from b12x.attention._shared.mla.kernel import (
-                shared_unified_split_arrive,
+        with device_ctx:
+            config = selection.config
+            state_layout = _layout_for_config(caps, config)
+            sm_count = resolve_active_sm_count(device)
+            compiled = compile_sparse_mla(
+                caps,
+                device.ordinal,
+                query.prefill_mg_enabled,
+                sm_count,
+                config.num_splits,
+                config.dsv4_heads_per_block,
+                query.glm_h8_native_env,
+                config.use_prefill_mg,
             )
+            load_programs(compiled)
+            split_arrive = None
+            if bool(getattr(compiled, "unified_fused_merge", False)):
+                from b12x.attention._shared.mla.kernel import (
+                    shared_unified_split_arrive,
+                )
 
-            split_arrive = shared_unified_split_arrive(
-                torch.device("cuda", device.ordinal),
-                min_slots=caps.max_q_rows * int(getattr(compiled, "h_blocks", 1)),
+                split_arrive = shared_unified_split_arrive(
+                    target_device,
+                    min_slots=caps.max_q_rows * int(getattr(compiled, "h_blocks", 1)),
+                )
+            return _SparseMlaState(
+                caps,
+                state_layout,
+                query,
+                sm_count if sm_count is not None else device.identity.sm_count,
+                config=config,
+                _compiled=compiled,
+                _split_arrive=split_arrive,
             )
-        return _SparseMlaState(
-            caps,
-            state_layout,
-            query,
-            sm_count if sm_count is not None else device.identity.sm_count,
-            config=config,
-            _compiled=compiled,
-            _split_arrive=split_arrive,
-        )
 
     def compile_jobs(config, device):
         from b12x.attention._shared.mla.prefill import resolve_active_sm_count
@@ -1316,11 +1329,17 @@ class _WriterState:
             raise ValueError("cache-writer page size differs from preparation")
         if slot_mapping.dtype != self.slot_mapping.dtype:
             raise ValueError("cache-writer slot dtype differs from preparation")
-        if self.nvfp4:
-            args = writer._nvfp4_mla_writer_args(kv_c, kv_c, kv_cache, slot_mapping)
-        else:
-            args = writer._glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
-        writer.run_compiled(self.compiled, args)
+        device_ctx = (
+            torch.cuda.device(kv_cache.device)
+            if kv_cache.is_cuda and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with device_ctx:
+            if self.nvfp4:
+                args = writer._nvfp4_mla_writer_args(kv_c, kv_c, kv_cache, slot_mapping)
+            else:
+                args = writer._glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
+            writer.run_compiled(self.compiled, args)
 
 
 def plan_cache_writer(
@@ -1388,22 +1407,33 @@ def plan_cache_writer(
     }
 
     def materialize(selection, device):
-        if record_bytes == 304:
-            compiled = writer._compile_nvfp4_mla_writer(
-                kv_c,
-                kv_c,
-                kv_cache,
-                slot_mapping,
-                True,
-                False,
-                max_tokens=int(slot_mapping.shape[0]),
-            )
-        else:
-            compiled = writer._compile_glm_next_mla_cache_writer(
-                kv_c, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
-            )
-        load_programs(compiled)
-        return _WriterState(kv_cache, slot_mapping, compiled, record_bytes == 304)
+        target_device = (
+            torch.device("cuda", device.ordinal)
+            if hasattr(device, "ordinal")
+            else kv_c.device
+        )
+        device_ctx = (
+            torch.cuda.device(target_device)
+            if target_device.type == "cuda" and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with device_ctx:
+            if record_bytes == 304:
+                compiled = writer._compile_nvfp4_mla_writer(
+                    kv_c,
+                    kv_c,
+                    kv_cache,
+                    slot_mapping,
+                    True,
+                    False,
+                    max_tokens=int(slot_mapping.shape[0]),
+                )
+            else:
+                compiled = writer._compile_glm_next_mla_cache_writer(
+                    kv_c, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
+                )
+            load_programs(compiled)
+            return _WriterState(kv_cache, slot_mapping, compiled, record_bytes == 304)
 
     return Plan(
         contract=TUNING,
@@ -1445,8 +1475,14 @@ class _GlmNsaWriterState:
             raise ValueError("cache-writer slot dtype differs from preparation")
         if int(slot_mapping.shape[0]) == 0:
             return
-        args = writer._glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
-        writer.run_compiled(self.compiled, args)
+        device_ctx = (
+            torch.cuda.device(kv_cache.device)
+            if kv_cache.is_cuda and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with device_ctx:
+            args = writer._glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
+            writer.run_compiled(self.compiled, args)
 
 
 def plan_glm_nsa_cache_writer(
@@ -1508,12 +1544,27 @@ def plan_glm_nsa_cache_writer(
     }
 
     def materialize(selection, device):
-        del selection, device
-        compiled = writer._compile_glm_nsa_mla_cache_writer(
-            kv_c, k_pe, kv_cache, slot_mapping, max_tokens=int(slot_mapping.shape[0])
+        del selection
+        target_device = (
+            torch.device("cuda", device.ordinal)
+            if hasattr(device, "ordinal")
+            else kv_c.device
         )
-        load_programs(compiled)
-        return _GlmNsaWriterState(kv_cache, slot_mapping, compiled)
+        device_ctx = (
+            torch.cuda.device(target_device)
+            if target_device.type == "cuda" and torch.cuda.is_available()
+            else nullcontext()
+        )
+        with device_ctx:
+            compiled = writer._compile_glm_nsa_mla_cache_writer(
+                kv_c,
+                k_pe,
+                kv_cache,
+                slot_mapping,
+                max_tokens=int(slot_mapping.shape[0]),
+            )
+            load_programs(compiled)
+            return _GlmNsaWriterState(kv_cache, slot_mapping, compiled)
 
     return Plan(
         contract=TUNING,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -322,10 +323,46 @@ def plan_decode_layer(
     def _materialize(selection, device) -> PreparedDecodeState:
         ordinal = int(device.ordinal)
         cfg = selection.config
-        if query.backend == "trellismx_p8":
-            pre = compile_trellismx_decode_pre_ffn(
+        dev_ctx = (
+            torch.cuda.device(ordinal) if torch.cuda.is_available() else nullcontext()
+        )
+        with dev_ctx:
+            if query.backend == "trellismx_p8":
+                pre = compile_trellismx_decode_pre_ffn(
+                    ordinal,
+                    **_trellismx_pre_kwargs(
+                        query,
+                        cfg,
+                        device_slot_selection=device_slot_selection,
+                        slot_bias=eff_slot_bias,
+                        num_banks=num_banks,
+                    ),
+                )
+                post = compile_trellismx_decode_post_ffn(
+                    ordinal,
+                    **_trellismx_post_kwargs(
+                        query,
+                        cfg,
+                        device_slot_selection=device_slot_selection,
+                        slot_bias=eff_slot_bias,
+                        num_banks=num_banks,
+                    ),
+                )
+                load_programs((pre, post))
+                if hasattr(pre, "_refresh_measured_bpsm"):
+                    pre._refresh_measured_bpsm()
+                if hasattr(post, "_refresh_measured_bpsm"):
+                    post._refresh_measured_bpsm()
+                return PreparedDecodeState(
+                    query=query,
+                    config=cfg,
+                    layout=layout,
+                    runner=pre,
+                    post_runner=post,
+                )
+            runner = compile_w4a8_decode_layer(
                 ordinal,
-                **_trellismx_pre_kwargs(
+                **_w4a8_compile_kwargs(
                     query,
                     cfg,
                     device_slot_selection=device_slot_selection,
@@ -333,48 +370,16 @@ def plan_decode_layer(
                     num_banks=num_banks,
                 ),
             )
-            post = compile_trellismx_decode_post_ffn(
-                ordinal,
-                **_trellismx_post_kwargs(
-                    query,
-                    cfg,
-                    device_slot_selection=device_slot_selection,
-                    slot_bias=eff_slot_bias,
-                    num_banks=num_banks,
-                ),
-            )
-            load_programs((pre, post))
-            if hasattr(pre, "_refresh_measured_bpsm"):
-                pre._refresh_measured_bpsm()
-            if hasattr(post, "_refresh_measured_bpsm"):
-                post._refresh_measured_bpsm()
+            load_programs(runner)
+            if hasattr(runner, "_refresh_measured_bpsm"):
+                runner._refresh_measured_bpsm()
             return PreparedDecodeState(
                 query=query,
                 config=cfg,
                 layout=layout,
-                runner=pre,
-                post_runner=post,
+                runner=runner,
+                post_runner=None,
             )
-        runner = compile_w4a8_decode_layer(
-            ordinal,
-            **_w4a8_compile_kwargs(
-                query,
-                cfg,
-                device_slot_selection=device_slot_selection,
-                slot_bias=eff_slot_bias,
-                num_banks=num_banks,
-            ),
-        )
-        load_programs(runner)
-        if hasattr(runner, "_refresh_measured_bpsm"):
-            runner._refresh_measured_bpsm()
-        return PreparedDecodeState(
-            query=query,
-            config=cfg,
-            layout=layout,
-            runner=runner,
-            post_runner=None,
-        )
 
     return Plan(
         contract=TUNING,

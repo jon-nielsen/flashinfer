@@ -102,7 +102,10 @@ def clear_mla_caches() -> None:
 
 
 def _is_cuda_graph_capture_active(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+    if device.type != "cuda" or not torch.cuda.is_initialized():
+        return False
+    with torch.cuda.device(device):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def _validate_tensor_storage_bounds(tensor: torch.Tensor, *, name: str) -> None:

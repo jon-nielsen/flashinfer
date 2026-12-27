@@ -1,8 +1,18 @@
 """Compiler-visible mutations for prepared sparse attention and latent writes."""
 
+from contextlib import nullcontext
+
 import torch
 
 from b12x.preparation.types import plan_from_handle
+
+
+def _cuda_device_ctx(device: torch.device):
+    return (
+        torch.cuda.device(device)
+        if device.type == "cuda" and torch.cuda.is_available()
+        else nullcontext()
+    )
 
 
 @torch.library.custom_op("b12x::sparse_mla_bound", mutates_args=("scratch",))
@@ -18,16 +28,17 @@ def attention(
 ) -> None:
     from ._preparation import state
 
-    prepared = state(plan_from_handle(plan_handle), device=q.device)
-    runtime = prepared.bind(
-        scratch=scratch,
-        q=q,
-        selected_indices=selected,
-        cache_seqlens_int32=cache_lengths,
-        nsa_cache_seqlens_int32=selected_lengths,
-        kv_cache=kv_cache,
-    )
-    prepared.run(runtime, kv_cache=kv_cache, attention_sink=attention_sink)
+    with _cuda_device_ctx(q.device):
+        prepared = state(plan_from_handle(plan_handle), device=q.device)
+        runtime = prepared.bind(
+            scratch=scratch,
+            q=q,
+            selected_indices=selected,
+            cache_seqlens_int32=cache_lengths,
+            nsa_cache_seqlens_int32=selected_lengths,
+            kv_cache=kv_cache,
+        )
+        prepared.run(runtime, kv_cache=kv_cache, attention_sink=attention_sink)
 
 
 @attention.register_fake
@@ -60,24 +71,25 @@ def attention_dual(
 ) -> None:
     from ._preparation import state
 
-    prepared = state(plan_from_handle(plan_handle), device=q.device)
-    runtime = prepared.bind(
-        scratch=scratch,
-        q=q,
-        selected_indices=selected,
-        cache_seqlens_int32=cache_lengths,
-        nsa_cache_seqlens_int32=selected_lengths,
-        kv_cache=kv_cache,
-        extra_kv_cache=extra_kv_cache,
-        extra_selected_indices=extra_selected,
-        extra_selected_lengths=extra_selected_lengths,
-    )
-    prepared.run(
-        runtime,
-        kv_cache=kv_cache,
-        extra_kv_cache=extra_kv_cache,
-        attention_sink=attention_sink,
-    )
+    with _cuda_device_ctx(q.device):
+        prepared = state(plan_from_handle(plan_handle), device=q.device)
+        runtime = prepared.bind(
+            scratch=scratch,
+            q=q,
+            selected_indices=selected,
+            cache_seqlens_int32=cache_lengths,
+            nsa_cache_seqlens_int32=selected_lengths,
+            kv_cache=kv_cache,
+            extra_kv_cache=extra_kv_cache,
+            extra_selected_indices=extra_selected,
+            extra_selected_lengths=extra_selected_lengths,
+        )
+        prepared.run(
+            runtime,
+            kv_cache=kv_cache,
+            extra_kv_cache=extra_kv_cache,
+            attention_sink=attention_sink,
+        )
 
 
 @attention_dual.register_fake
@@ -106,9 +118,10 @@ def cache_write(
 ) -> None:
     from ._preparation import writer_state
 
-    writer_state(plan_from_handle(plan_handle), device=kv_cache.device).run(
-        latent, kv_cache, slots
-    )
+    with _cuda_device_ctx(kv_cache.device):
+        writer_state(plan_from_handle(plan_handle), device=kv_cache.device).run(
+            latent, kv_cache, slots
+        )
 
 
 @cache_write.register_fake
@@ -126,9 +139,10 @@ def glm_nsa_cache_write(
 ) -> None:
     from ._preparation import glm_nsa_writer_state
 
-    glm_nsa_writer_state(plan_from_handle(plan_handle), device=kv_cache.device).run(
-        latent, k_pe, kv_cache, slots
-    )
+    with _cuda_device_ctx(kv_cache.device):
+        glm_nsa_writer_state(plan_from_handle(plan_handle), device=kv_cache.device).run(
+            latent, k_pe, kv_cache, slots
+        )
 
 
 @glm_nsa_cache_write.register_fake
@@ -155,23 +169,24 @@ def pooled_selection(
     from b12x.preparation.types import require_prepared
     from .pooled_selection import _PooledSelectionState
 
-    state = require_prepared(
-        plan_from_handle(plan_handle), "attention.sparse_mla", pools.device
-    )
-    if not isinstance(state, _PooledSelectionState):
-        raise ValueError("pooled selection requires a pooled-selection plan")
-    state.run(
-        pools,
-        positions,
-        requests,
-        block_table,
-        output,
-        active_counts,
-        pool_size=pool_size,
-        block_size=block_size,
-        block_stride_rows=block_stride_rows,
-        num_cache_blocks=num_cache_blocks,
-    )
+    with _cuda_device_ctx(pools.device):
+        state = require_prepared(
+            plan_from_handle(plan_handle), "attention.sparse_mla", pools.device
+        )
+        if not isinstance(state, _PooledSelectionState):
+            raise ValueError("pooled selection requires a pooled-selection plan")
+        state.run(
+            pools,
+            positions,
+            requests,
+            block_table,
+            output,
+            active_counts,
+            pool_size=pool_size,
+            block_size=block_size,
+            block_stride_rows=block_stride_rows,
+            num_cache_blocks=num_cache_blocks,
+        )
 
 
 @pooled_selection.register_fake

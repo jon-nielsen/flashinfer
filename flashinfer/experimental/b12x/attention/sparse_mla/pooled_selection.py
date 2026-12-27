@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -182,29 +183,35 @@ def expand_pooled_topk_to_physical_slots(
         )
     elif rows:
         block_cols = 128
-        _expand_pooled_topk_to_physical_slots_kernel[
-            (rows, triton.cdiv(output_width, block_cols))
-        ](
-            pool_indices,
-            last_token_positions,
-            request_ids,
-            block_table,
-            output,
-            active_counts,
-            int(pool_indices.stride(0)),
-            int(block_table.stride(0)),
-            int(output.stride(0)),
-            int(block_table.shape[0]),
-            int(block_table.shape[1]),
-            int(num_cache_blocks),
-            HISTORY_TOKENS=pool_topk * pool_size,
-            OUTPUT_WIDTH=output_width,
-            POOL_SIZE=pool_size,
-            BLOCK_SIZE=block_size,
-            BLOCK_STRIDE_ROWS=block_stride_rows,
-            BLOCK_COLS=block_cols,
-            num_warps=4,
+        dev_ctx = (
+            torch.cuda.device(pool_indices.device)
+            if pool_indices.is_cuda and torch.cuda.is_available()
+            else nullcontext()
         )
+        with dev_ctx:
+            _expand_pooled_topk_to_physical_slots_kernel[
+                (rows, triton.cdiv(output_width, block_cols))
+            ](
+                pool_indices,
+                last_token_positions,
+                request_ids,
+                block_table,
+                output,
+                active_counts,
+                int(pool_indices.stride(0)),
+                int(block_table.stride(0)),
+                int(output.stride(0)),
+                int(block_table.shape[0]),
+                int(block_table.shape[1]),
+                int(num_cache_blocks),
+                HISTORY_TOKENS=pool_topk * pool_size,
+                OUTPUT_WIDTH=output_width,
+                POOL_SIZE=pool_size,
+                BLOCK_SIZE=block_size,
+                BLOCK_STRIDE_ROWS=block_stride_rows,
+                BLOCK_COLS=block_cols,
+                num_warps=4,
+            )
 
 
 @dataclass(frozen=True)
@@ -280,26 +287,32 @@ class _PooledSelectionState:
         ):
             raise ValueError("pooled selection exceeds prepared capacity")
         if rows:
-            self.program[(rows, triton.cdiv(q.max_width, 128), 1)](
-                pool_indices,
-                positions,
-                request_ids,
-                block_table,
-                output,
-                active_counts,
-                int(pool_indices.stride(0)),
-                int(block_table.stride(0)),
-                int(output.stride(0)),
-                int(block_table.shape[0]),
-                int(block_table.shape[1]),
-                int(num_cache_blocks),
-                q.pool_topk * q.pool_size,
-                q.max_width,
-                q.pool_size,
-                q.page_size,
-                q.physical_block_size,
-                128,
+            dev_ctx = (
+                torch.cuda.device(pool_indices.device)
+                if pool_indices.is_cuda and torch.cuda.is_available()
+                else nullcontext()
             )
+            with dev_ctx:
+                self.program[(rows, triton.cdiv(q.max_width, 128), 1)](
+                    pool_indices,
+                    positions,
+                    request_ids,
+                    block_table,
+                    output,
+                    active_counts,
+                    int(pool_indices.stride(0)),
+                    int(block_table.stride(0)),
+                    int(output.stride(0)),
+                    int(block_table.shape[0]),
+                    int(block_table.shape[1]),
+                    int(num_cache_blocks),
+                    q.pool_topk * q.pool_size,
+                    q.max_width,
+                    q.pool_size,
+                    q.page_size,
+                    q.physical_block_size,
+                    128,
+                )
 
 
 def plan_pooled_selection(
@@ -374,9 +387,15 @@ def plan_pooled_selection(
     payload.pop("autotune_effort", None)
 
     def _materialize(_selection, detected) -> _PooledSelectionState:
-        program = compile_pooled_selection(payload, detected.ordinal)
-        load_programs(program)
-        return _PooledSelectionState(query, program)
+        dev_ctx = (
+            torch.cuda.device(detected.ordinal)
+            if torch.cuda.is_available()
+            else nullcontext()
+        )
+        with dev_ctx:
+            program = compile_pooled_selection(payload, detected.ordinal)
+            load_programs(program)
+            return _PooledSelectionState(query, program)
 
     return Plan(
         contract=TUNING,

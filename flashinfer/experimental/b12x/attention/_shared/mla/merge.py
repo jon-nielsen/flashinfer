@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -1750,6 +1751,11 @@ def _sparse_mla_split_decode_merge_flat_launch(
 ) -> object:
     if int(output.shape[0]) == 0:
         return None
+    dev_ctx = (
+        torch.cuda.device(output.device)
+        if output.is_cuda and torch.cuda.is_available()
+        else nullcontext()
+    )
     if _prepared is not None:
         if not has_attn_sink:
             merge_args = (
@@ -1759,7 +1765,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 _to_kernel_tensor(tmp_lse, cutlass.Float32, assumed_align=4),
                 _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
                 _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-                current_cuda_stream(),
+                current_cuda_stream(output.device),
             )
         else:
             merge_args = (
@@ -1770,9 +1776,10 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
                 _to_kernel_tensor(attn_sink, cutlass.Float32, assumed_align=4),
                 _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-                current_cuda_stream(),
+                current_cuda_stream(output.device),
             )
-        return run_compiled(_prepared, merge_args)
+        with dev_ctx:
+            return run_compiled(_prepared, merge_args)
     static_num_chunks_or_none = (
         int(static_num_chunks) if int(static_num_chunks) > 0 else None
     )
@@ -1797,7 +1804,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
             _to_kernel_tensor(tmp_lse, cutlass.Float32, assumed_align=4),
             _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
             _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-            current_cuda_stream(),
+            current_cuda_stream(output.device),
         )
         merge_kernel = _build_sparse_mla_split_merge_kernel(
             static_num_chunks_or_none,
@@ -1855,12 +1862,13 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 "c1_fast_max_ctas",
             ),
         )
-        return b12x_launch(
-            merge_kernel,
-            compile_spec=merge_spec,
-            compile_args=merge_args,
-            runtime_args=merge_args,
-        )
+        with dev_ctx:
+            return b12x_launch(
+                merge_kernel,
+                compile_spec=merge_spec,
+                compile_args=merge_args,
+                runtime_args=merge_args,
+            )
 
     merge_args = (
         _to_kernel_tensor(tmp_output, _torch_to_cutlass_dtype(tmp_output.dtype)),
@@ -1868,7 +1876,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         _to_kernel_tensor(num_chunks_ptr, cutlass.Int32, assumed_align=4),
         _to_kernel_tensor(attn_sink, cutlass.Float32, assumed_align=4),
         _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
-        current_cuda_stream(),
+        current_cuda_stream(output.device),
     )
     merge_kernel = _build_sparse_mla_split_sink_merge_kernel(
         static_num_chunks_or_none,
@@ -1930,12 +1938,13 @@ def _sparse_mla_split_decode_merge_flat_launch(
             "c1_fast_max_ctas",
         ),
     )
-    return b12x_launch(
-        merge_kernel,
-        compile_spec=merge_spec,
-        compile_args=merge_args,
-        runtime_args=merge_args,
-    )
+    with dev_ctx:
+        return b12x_launch(
+            merge_kernel,
+            compile_spec=merge_spec,
+            compile_args=merge_args,
+            runtime_args=merge_args,
+        )
 
 
 @torch.library.custom_op(

@@ -78,6 +78,7 @@ mode, so the mode is server-static and joins the kernel compile identity.
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from functools import lru_cache
 from threading import RLock
 
@@ -1251,7 +1252,7 @@ def _glm_next_cache_writer_args(
         Int64(int(kv_cache.stride(1))),
         Int64(slot_capacity),
         Int32(num_tokens),
-        current_cuda_stream(),
+        current_cuda_stream(kv_cache.device),
     )
 
 
@@ -1307,10 +1308,16 @@ def _compile_glm_next_mla_cache_writer(
     with _GLM_NEXT_WRITER_LOCK:
         compiled = _GLM_NEXT_WRITER_COMPILED.get(signature)
     if compiled is None:
-        kernel, args, spec = _glm_next_cache_writer_launch(
-            kv_c, kv_cache, slot_mapping, use_pdl=signature[3]
+        dev_ctx = (
+            torch.cuda.device(kv_cache.device)
+            if kv_cache.is_cuda and torch.cuda.is_available()
+            else nullcontext()
         )
-        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with dev_ctx:
+            kernel, args, spec = _glm_next_cache_writer_launch(
+                kv_c, kv_cache, slot_mapping, use_pdl=signature[3]
+            )
+            compiled = compile_cute(kernel, *args, compile_spec=spec)
         with _GLM_NEXT_WRITER_LOCK:
             _GLM_NEXT_WRITER_COMPILED[signature] = compiled
     return compiled
@@ -1325,22 +1332,28 @@ def _concat_and_cache_glm_next_mla_flat_launch(
         return
     # Flat op keeps use_pdl device-constant (max_tokens=None) so warming up on
     # one batch size and capturing a CUDA graph at another never misses cache.
-    signature = _glm_next_cache_writer_signature(
-        kv_c, kv_cache, slot_mapping, max_tokens=None
+    dev_ctx = (
+        torch.cuda.device(kv_cache.device)
+        if kv_cache.is_cuda and torch.cuda.is_available()
+        else nullcontext()
     )
-    with _GLM_NEXT_WRITER_LOCK:
-        compiled = _GLM_NEXT_WRITER_COMPILED.get(signature)
-    if compiled is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "GLM_NEXT cache-writer compile miss during CUDA graph capture; "
-                "prepare its exact writer specialization before capture"
-            )
-        compiled = _compile_glm_next_mla_cache_writer(
+    with dev_ctx:
+        signature = _glm_next_cache_writer_signature(
             kv_c, kv_cache, slot_mapping, max_tokens=None
         )
-    args = _glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
-    run_compiled(compiled, args)
+        with _GLM_NEXT_WRITER_LOCK:
+            compiled = _GLM_NEXT_WRITER_COMPILED.get(signature)
+        if compiled is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "GLM_NEXT cache-writer compile miss during CUDA graph capture; "
+                    "prepare its exact writer specialization before capture"
+                )
+            compiled = _compile_glm_next_mla_cache_writer(
+                kv_c, kv_cache, slot_mapping, max_tokens=None
+            )
+        args = _glm_next_cache_writer_args(kv_c, kv_cache, slot_mapping)
+        run_compiled(compiled, args)
 
 
 @torch.library.custom_op(
@@ -1713,7 +1726,7 @@ def _glm_nsa_cache_writer_args(
         Int64(int(kv_cache.stride(1))),
         Int64(slot_capacity),
         Int32(num_tokens),
-        current_cuda_stream(),
+        current_cuda_stream(kv_cache.device),
     )
 
 
@@ -1779,10 +1792,16 @@ def _compile_glm_nsa_mla_cache_writer(
     with _GLM_NEXT_WRITER_LOCK:
         compiled = _GLM_NSA_WRITER_COMPILED.get(signature)
     if compiled is None:
-        kernel, args, spec = _glm_nsa_cache_writer_launch(
-            kv_c, k_pe, kv_cache, slot_mapping, use_pdl=signature[3]
+        dev_ctx = (
+            torch.cuda.device(kv_cache.device)
+            if kv_cache.is_cuda and torch.cuda.is_available()
+            else nullcontext()
         )
-        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with dev_ctx:
+            kernel, args, spec = _glm_nsa_cache_writer_launch(
+                kv_c, k_pe, kv_cache, slot_mapping, use_pdl=signature[3]
+            )
+            compiled = compile_cute(kernel, *args, compile_spec=spec)
         with _GLM_NEXT_WRITER_LOCK:
             _GLM_NSA_WRITER_COMPILED[signature] = compiled
     return compiled
@@ -1798,22 +1817,28 @@ def _concat_and_cache_glm_nsa_mla_flat_launch(
         return
     # Keep use_pdl device-constant (max_tokens=None) on the flat op so warming up
     # on one batch size and capturing a CUDA graph at another never misses cache.
-    signature = _glm_nsa_cache_writer_signature(
-        kv_c, k_pe, kv_cache, slot_mapping, max_tokens=None
+    dev_ctx = (
+        torch.cuda.device(kv_cache.device)
+        if kv_cache.is_cuda and torch.cuda.is_available()
+        else nullcontext()
     )
-    with _GLM_NEXT_WRITER_LOCK:
-        compiled = _GLM_NSA_WRITER_COMPILED.get(signature)
-    if compiled is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "GLM_NSA cache-writer compile miss during CUDA graph capture; "
-                "prepare its exact writer specialization before capture"
-            )
-        compiled = _compile_glm_nsa_mla_cache_writer(
+    with dev_ctx:
+        signature = _glm_nsa_cache_writer_signature(
             kv_c, k_pe, kv_cache, slot_mapping, max_tokens=None
         )
-    args = _glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
-    run_compiled(compiled, args)
+        with _GLM_NEXT_WRITER_LOCK:
+            compiled = _GLM_NSA_WRITER_COMPILED.get(signature)
+        if compiled is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "GLM_NSA cache-writer compile miss during CUDA graph capture; "
+                    "prepare its exact writer specialization before capture"
+                )
+            compiled = _compile_glm_nsa_mla_cache_writer(
+                kv_c, k_pe, kv_cache, slot_mapping, max_tokens=None
+            )
+        args = _glm_nsa_cache_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
+        run_compiled(compiled, args)
 
 
 @torch.library.custom_op(
@@ -2002,7 +2027,7 @@ def _nvfp4_mla_writer_args(
         Int64(int(kv_cache.stride(1))),
         Int64(slot_capacity),
         Int32(num_tokens),
-        current_cuda_stream(),
+        current_cuda_stream(kv_cache.device),
     )
 
 
@@ -2090,16 +2115,22 @@ def _compile_nvfp4_mla_writer(
     with _GLM_NEXT_WRITER_LOCK:
         compiled = _NVFP4_WRITER_COMPILED.get(signature)
     if compiled is None:
-        kernel, args, spec = _nvfp4_mla_writer_launch(
-            kv_c,
-            k_pe,
-            kv_cache,
-            slot_mapping,
-            per_token_scale,
-            has_rope,
-            use_pdl=signature[6],
+        dev_ctx = (
+            torch.cuda.device(kv_cache.device)
+            if kv_cache.is_cuda and torch.cuda.is_available()
+            else nullcontext()
         )
-        compiled = compile_cute(kernel, *args, compile_spec=spec)
+        with dev_ctx:
+            kernel, args, spec = _nvfp4_mla_writer_launch(
+                kv_c,
+                k_pe,
+                kv_cache,
+                slot_mapping,
+                per_token_scale,
+                has_rope,
+                use_pdl=signature[6],
+            )
+            compiled = compile_cute(kernel, *args, compile_spec=spec)
         with _GLM_NEXT_WRITER_LOCK:
             _NVFP4_WRITER_COMPILED[signature] = compiled
     return compiled
@@ -2117,28 +2148,34 @@ def _concat_and_cache_nvfp4_mla_fp8_rope_flat_launch(
         return
     # Flat op keeps use_pdl device-constant (max_tokens=None) so warming up on
     # one batch size and capturing a CUDA graph at another never misses cache.
-    signature = _nvfp4_mla_writer_signature(
-        kv_c, kv_cache, slot_mapping, per_token_scale, has_rope, max_tokens=None
+    dev_ctx = (
+        torch.cuda.device(kv_cache.device)
+        if kv_cache.is_cuda and torch.cuda.is_available()
+        else nullcontext()
     )
-    with _GLM_NEXT_WRITER_LOCK:
-        compiled = _NVFP4_WRITER_COMPILED.get(signature)
-    if compiled is None:
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeError(
-                "NVFP4 MLA cache-writer compile miss during CUDA graph capture; "
-                "warm the exact specialization before capture"
-            )
-        compiled = _compile_nvfp4_mla_writer(
-            kv_c,
-            k_pe,
-            kv_cache,
-            slot_mapping,
-            per_token_scale,
-            has_rope,
-            max_tokens=None,
+    with dev_ctx:
+        signature = _nvfp4_mla_writer_signature(
+            kv_c, kv_cache, slot_mapping, per_token_scale, has_rope, max_tokens=None
         )
-    args = _nvfp4_mla_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
-    run_compiled(compiled, args)
+        with _GLM_NEXT_WRITER_LOCK:
+            compiled = _NVFP4_WRITER_COMPILED.get(signature)
+        if compiled is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "NVFP4 MLA cache-writer compile miss during CUDA graph capture; "
+                    "warm the exact specialization before capture"
+                )
+            compiled = _compile_nvfp4_mla_writer(
+                kv_c,
+                k_pe,
+                kv_cache,
+                slot_mapping,
+                per_token_scale,
+                has_rope,
+                max_tokens=None,
+            )
+        args = _nvfp4_mla_writer_args(kv_c, k_pe, kv_cache, slot_mapping)
+        run_compiled(compiled, args)
 
 
 @torch.library.custom_op(
@@ -2451,7 +2488,7 @@ def _compressed_cache_writer_args(
         Int64(record_bytes),
         Int64(int(cache.shape[0]) * page_size),
         Int32(int(slot_mapping.shape[0])),
-        current_cuda_stream(),
+        current_cuda_stream(cache.device),
     )
     if cache_kind == "swa" or cache_format == "deepseek_v4":
         args = (kv_arg, cache_arg, slots_arg, Int64(int(kv.stride(0))), *tail_args)
@@ -2575,7 +2612,7 @@ def _snapshot_cache_writer_args(kv, cache, slots, history, history_rows, page_si
         Int64(cache.shape[0] * page_size),
         Int32(slots.shape[0]),
         Int32(history_rows.shape[0]),
-        current_cuda_stream(),
+        current_cuda_stream(cache.device),
     )
 
 
