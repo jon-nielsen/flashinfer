@@ -348,8 +348,11 @@ class _IslandWarpSpecRS:
                                     * Int64(8)
                                     + Int64(4 + xi)
                                 ) * Int64(4)
+                        flush_off = Int64(65536) + (
+                            Int64(bidx) * Int64(6) + Int64(tidx)
+                        ) * Int64(128)
                         _flush_and_store_release_sys_u32(
-                            peer_base + ws_off + Int64(252),
+                            peer_base + flag_base + flush_off,
                             peer_base + flag_base + off_f,
                             tag,
                         )
@@ -584,13 +587,16 @@ class _IslandWarpSpecAG:
                             peer_base = Int64(slabs[lpeers[li]].toint())
                     is_x = tidx < Int32(3)
                     p_idx = Int64(tidx) if is_x else Int64(tidx - Int32(3))
+                    flush_off = Int64(65536) + (
+                        Int64(bidx) * Int64(6) + Int64(tidx)
+                    ) * Int64(128)
                     if cutlass.const_expr(c < self._num_chunks):
                         send_off = (
                             (Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12)
                             + (p_idx if is_x else Int64(3) + p_idx)
                         ) * Int64(4)
                         _flush_and_store_release_sys_u32(
-                            peer_base + ws_off + Int64(252),
+                            peer_base + flag_base + flush_off,
                             peer_base + flag_base + send_off,
                             tag,
                         )
@@ -612,7 +618,7 @@ class _IslandWarpSpecAG:
                             + p_idx
                         ) * Int64(4)
                         _flush_and_store_release_sys_u32(
-                            peer_base + ws_off + Int64(252),
+                            peer_base + flag_base + flush_off,
                             peer_base + flag_base + send_off2,
                             tag,
                         )
@@ -675,7 +681,7 @@ def get_ws_rs_kernel(rank: int, device_index: int):
     del device_index
     fake = _ptr(Uint32, 16, 16)
     return b12x_compile(
-        _IslandWarpSpecRS(rank, w_sw=2, w_cross=1, num_chunks=16),
+        _IslandWarpSpecRS(rank, w_sw=2, w_cross=1, num_chunks=4),
         *([fake] * 18),
         Int64(0),
         Int64(0),
@@ -684,7 +690,7 @@ def get_ws_rs_kernel(rank: int, device_index: int):
         Int32(32),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_ws.rs", 4, (rank, 2, 1, 16)
+            "comm.pcie.island_ws.rs", 5, (rank, 2, 1, 4)
         ),
     )
 
@@ -694,7 +700,7 @@ def get_ws_ag_kernel(rank: int, device_index: int):
     del device_index
     fake = _ptr(Uint32, 16, 16)
     return b12x_compile(
-        _IslandWarpSpecAG(rank, warps_per_peer=2, num_chunks=8),
+        _IslandWarpSpecAG(rank, warps_per_peer=2, num_chunks=2),
         *([fake] * 18),
         Int64(0),
         Int64(0),
@@ -703,6 +709,6 @@ def get_ws_ag_kernel(rank: int, device_index: int):
         Int32(32),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_ws.ag", 4, (rank, 2, 8)
+            "comm.pcie.island_ws.ag", 5, (rank, 2, 2)
         ),
     )
