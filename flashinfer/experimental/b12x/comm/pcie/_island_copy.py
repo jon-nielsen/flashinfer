@@ -13,7 +13,6 @@ from cutlass import Float32, Int32, Int64, Uint8, Uint32
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.intrinsics.memory import (
-    ld_global_cg_v4_u32,
     ld_global_v4_u32,
     st_global_v4_u32,
 )
@@ -24,8 +23,11 @@ from b12x._lib.utils.device import (
 )
 from b12x._lib.program_cache import program_cache
 from ._cute_intrinsics import (
+    flush_and_store_release_sys_u32,
     graph_epoch_arrive_serialized,
     ld_relaxed_gpu_u32,
+    ld_relaxed_sys_global_v4_u32,
+    st_relaxed_sys_global_v4_u32,
 )
 from ._dcp_cute_common import (
     _fence_acq_rel_sys,
@@ -86,7 +88,7 @@ class _Rendezvous:
                 source = Int64(rx[i].toint())
         _fence_acq_rel_sys()
         if lane < Int32(self.peers):
-            _store_release_sys_u32(dest, tag)
+            flush_and_store_release_sys_u32(dest, dest, tag)
         cute.arch.barrier()
         if lane < Int32(self.peers):
             _wait_for(source, tag, 0)
@@ -428,10 +430,22 @@ class _A2A4x4Bulk:
     @cute.jit
     def __call__(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
         inp: cute.Pointer,
         out: cute.Pointer,
         a2a_off: Int64,
@@ -442,17 +456,50 @@ class _A2A4x4Bulk:
         stream: cuda.CUstream,
     ):
         self.kernel(
-            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-            inp, out, a2a_off, bank_stride, st, c_v4, blocks,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            out,
+            a2a_off,
+            bank_stride,
+            st,
+            c_v4,
+            blocks,
         ).launch(grid=(blocks, 1, 1), block=(self._threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
         inp: cute.Pointer,
         out: cute.Pointer,
         a2a_off: Int64,
@@ -500,48 +547,65 @@ class _A2A4x4Bulk:
                     r_dst = i_dst * 4 + l_dst
                     in_off = ((row * Int64(16) + Int64(r_dst)) * c_v4 + col) * Int64(16)
                     w0, w1, w2, w3 = ld_global_v4_u32(in_addr + in_off)
-                    if cutlass.const_expr(l_dst == self._lane and i_dst == self._island):
+                    if cutlass.const_expr(
+                        l_dst == self._lane and i_dst == self._island
+                    ):
                         st_global_v4_u32(
                             out_addr + Int64(self._rank) * slice_bytes + p_bytes,
-                            w0, w1, w2, w3,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
                         )
                     elif cutlass.const_expr(l_dst == self._lane):
                         xpeer = i_dst * 4 + self._lane
-                        st_global_v4_u32(
+                        st_relaxed_sys_global_v4_u32(
                             Int64(slabs[xpeer].toint())
                             + hop2_off
                             + Int64(self._rank) * slice_bytes
                             + p_bytes,
-                            w0, w1, w2, w3,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
                         )
                     else:
                         lpeer = self._island * 4 + l_dst
-                        st_global_v4_u32(
+                        st_relaxed_sys_global_v4_u32(
                             Int64(slabs[lpeer].toint())
                             + hop1_off
                             + Int64(i_dst * 4 + self._lane) * slice_bytes
                             + p_bytes,
-                            w0, w1, w2, w3,
+                            w0,
+                            w1,
+                            w2,
+                            w3,
                         )
             p += stride
 
-        # Per-CTA 3-peer intra-island barrier (all-warp BAR1 drain + acquire).
+        # Per-CTA 3-peer intra-island barrier (all-warp BAR1 drain + non-posted MRd flush).
         _fence_acq_rel_sys()
         cute.arch.barrier()
-        if tidx == Int32(0):
+        if tidx < Int32(3):
             flag_base = Int64(_A2A_HOP1_FLAGS_OFF) + (
                 Int64(bank) * Int64(MAX_BLOCKS) + Int64(bidx)
             ) * Int64(12)
+            peer_base = Int64(0)
             for d in cutlass.range_constexpr(1, 4):
-                lpeer = self._island * 4 + (self._lane ^ d)
-                _store_release_sys_u32(
-                    Int64(slabs[lpeer].toint()) + flag_base + Int64((d - 1) * 4), tag
-                )
-            for d in cutlass.range_constexpr(1, 4):
-                f_addr = self_base + flag_base + Int64((d - 1) * 4)
+                if tidx == Int32(d - 1):
+                    peer_base = Int64(
+                        slabs[self._island * 4 + (self._lane ^ d)].toint()
+                    )
+            off_f = flag_base + Int64(tidx) * Int64(4)
+            flush_and_store_release_sys_u32(
+                peer_base + Int64(252),
+                peer_base + off_f,
+                tag,
+            )
+            f_addr = self_base + off_f
+            obs = _load_acquire_sys_u32(f_addr)
+            while Int32(obs - tag) < Int32(0):
                 obs = _load_acquire_sys_u32(f_addr)
-                while Int32(obs - tag) < Int32(0):
-                    obs = _load_acquire_sys_u32(f_addr)
         cute.arch.barrier()
         _fence_acquire_sys()
 
@@ -551,53 +615,63 @@ class _A2A4x4Bulk:
             p_bytes = p * Int64(16)
             for d_l in cutlass.range_constexpr(1, 4):
                 l_src = self._lane ^ d_l
-                w = ld_global_cg_v4_u32(
+                w = ld_relaxed_sys_global_v4_u32(
                     self_base
                     + hop1_off
                     + Int64(self._island * 4 + l_src) * slice_bytes
                     + p_bytes
                 )
                 st_global_v4_u32(
-                    out_addr
-                    + Int64(self._island * 4 + l_src) * slice_bytes
-                    + p_bytes,
-                    w[0], w[1], w[2], w[3],
+                    out_addr + Int64(self._island * 4 + l_src) * slice_bytes + p_bytes,
+                    w[0],
+                    w[1],
+                    w[2],
+                    w[3],
                 )
                 for d_i in cutlass.range_constexpr(1, 4):
                     i_dst = self._island ^ d_i
                     xpeer = i_dst * 4 + self._lane
-                    w2 = ld_global_cg_v4_u32(
+                    w2 = ld_relaxed_sys_global_v4_u32(
                         self_base
                         + hop1_off
                         + Int64(i_dst * 4 + l_src) * slice_bytes
                         + p_bytes
                     )
-                    st_global_v4_u32(
+                    st_relaxed_sys_global_v4_u32(
                         Int64(slabs[xpeer].toint())
                         + hop2_off
                         + Int64(self._island * 4 + l_src) * slice_bytes
                         + p_bytes,
-                        w2[0], w2[1], w2[2], w2[3],
+                        w2[0],
+                        w2[1],
+                        w2[2],
+                        w2[3],
                     )
             p += stride
 
-        # Per-CTA 3-peer cross-island barrier (all-warp BAR1 drain + acquire).
+        # Per-CTA 3-peer cross-island barrier (all-warp BAR1 drain + non-posted MRd flush).
         _fence_acq_rel_sys()
         cute.arch.barrier()
-        if tidx == Int32(0):
+        if tidx < Int32(3):
             flag_base = Int64(_A2A_HOP2_FLAGS_OFF) + (
                 Int64(bank) * Int64(MAX_BLOCKS) + Int64(bidx)
             ) * Int64(12)
+            peer_base = Int64(0)
             for d in cutlass.range_constexpr(1, 4):
-                xpeer = (self._island ^ d) * 4 + self._lane
-                _store_release_sys_u32(
-                    Int64(slabs[xpeer].toint()) + flag_base + Int64((d - 1) * 4), tag
-                )
-            for d in cutlass.range_constexpr(1, 4):
-                f_addr = self_base + flag_base + Int64((d - 1) * 4)
+                if tidx == Int32(d - 1):
+                    peer_base = Int64(
+                        slabs[(self._island ^ d) * 4 + self._lane].toint()
+                    )
+            off_f = flag_base + Int64(tidx) * Int64(4)
+            flush_and_store_release_sys_u32(
+                peer_base + Int64(252),
+                peer_base + off_f,
+                tag,
+            )
+            f_addr = self_base + off_f
+            obs = _load_acquire_sys_u32(f_addr)
+            while Int32(obs - tag) < Int32(0):
                 obs = _load_acquire_sys_u32(f_addr)
-                while Int32(obs - tag) < Int32(0):
-                    obs = _load_acquire_sys_u32(f_addr)
         cute.arch.barrier()
         _fence_acquire_sys()
 
@@ -609,15 +683,15 @@ class _A2A4x4Bulk:
                 i_src = self._island ^ d_i
                 for l_src in cutlass.range_constexpr(4):
                     r_src = i_src * 4 + l_src
-                    w = ld_global_cg_v4_u32(
-                        self_base
-                        + hop2_off
-                        + Int64(r_src) * slice_bytes
-                        + p_bytes
+                    w = ld_relaxed_sys_global_v4_u32(
+                        self_base + hop2_off + Int64(r_src) * slice_bytes + p_bytes
                     )
                     st_global_v4_u32(
                         out_addr + Int64(r_src) * slice_bytes + p_bytes,
-                        w[0], w[1], w[2], w[3],
+                        w[0],
+                        w[1],
+                        w[2],
+                        w[3],
                     )
             p += stride
 
@@ -694,7 +768,7 @@ def get_packet_programs(rank, threads, device_index):
     del device_index  # Keep device-local program handles distinct in the process cache.
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -702,7 +776,7 @@ def get_packet_programs(rank, threads, device_index):
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -798,9 +872,7 @@ def get_packet_programs(rank, threads, device_index):
         if main.cuda_stream == transport.cuda_stream:
             raise ValueError("island packet compute and copy streams must be distinct")
         stream = cuda_stream_from_int_or_current(main.cuda_stream)
-        require_min_compute_sms(
-            1, stream=stream, owner="PCIe island copy rendezvous"
-        )
+        require_min_compute_sms(1, stream=stream, owner="PCIe island copy rendezvous")
         quarter_bytes = quarter_capacity * 4
         # The SM protocol keeps both of its banks through the next SM invocation.
         base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
@@ -989,9 +1061,7 @@ def _setup_packet_context(
     if main.cuda_stream == transport.cuda_stream:
         raise ValueError("island packet compute and copy streams must be distinct")
     cu_stream = cuda_stream_from_int_or_current(main.cuda_stream)
-    require_min_compute_sms(
-        1, stream=cu_stream, owner="PCIe island copy rendezvous"
-    )
+    require_min_compute_sms(1, stream=cu_stream, owner="PCIe island copy rendezvous")
     quarter_bytes = quarter_capacity * 4
     base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
     bases = tuple(ptr + base_offset for ptr in slab_addresses)
@@ -1015,7 +1085,9 @@ def _setup_packet_context(
     counter3 = ptr32(local_base + 128)
     # Bytes [208..223] inside _FLAG_BYTES=256 hold disjoint 3-peer cross-island rendezvous slots.
     arrivals3_cross = tuple(ptr32(local_base + 212 + 4 * i) for i in range(3))
-    publications3_cross = tuple(ptr32(bases[p] + 212 + 4 * i) for i, p in enumerate(cross))
+    publications3_cross = tuple(
+        ptr32(bases[p] + 212 + 4 * i) for i, p in enumerate(cross)
+    )
     counter3_cross = ptr32(local_base + 208)
 
     def barrier():
@@ -1057,7 +1129,10 @@ def _ws_region_from_layout(final_offset: int, quarter_capacity: int) -> tuple[in
         return ((int(v) + 255) // 256) * 256
 
     vector_bytes = int(quarter_capacity) * 16
-    ro_off = _align256(_align256(int(final_offset) + 2 * vector_bytes) + copy_scratch_bytes(int(quarter_capacity)))
+    ro_off = _align256(
+        _align256(int(final_offset) + 2 * vector_bytes)
+        + copy_scratch_bytes(int(quarter_capacity))
+    )
     ws_off = _align256(ro_off + ro_region_bytes(int(quarter_capacity)))
     return ws_off, ws_slot_bytes_for_capacity(int(quarter_capacity))
 
@@ -1065,20 +1140,40 @@ def _ws_region_from_layout(final_offset: int, quarter_capacity: int) -> tuple[in
 @program_cache
 def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local"):
     if transport == "ws_ro":
-        from ._island_ws_cute import WS_FLAG_RESERVE_BYTES, WS_MAX_BLOCKS, get_ws_rs_kernel
+        from ._island_ws_cute import (
+            WS_FLAG_RESERVE_BYTES,
+            WS_MAX_BLOCKS,
+            get_ws_rs_kernel,
+        )
 
         ws_kernel = get_ws_rs_kernel(rank, device_index)
-        fallback = get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local")
+        fallback = get_reduce_scatter_programs(
+            rank, threads, device_index, transport="sm_local"
+        )
 
         def run_ws(
-            link, slab_addresses, input_address, output_address,
-            stage_offset, part_offset, final_offset, quarter_capacity,
-            elements, blocks, stream=None, active_blocks=None,
-            timing_address=0, timing_calls=0, timing_blocks=0, timing_slices=0,
+            link,
+            slab_addresses,
+            input_address,
+            output_address,
+            stage_offset,
+            part_offset,
+            final_offset,
+            quarter_capacity,
+            elements,
+            blocks,
+            stream=None,
+            active_blocks=None,
+            timing_address=0,
+            timing_calls=0,
+            timing_blocks=0,
+            timing_slices=0,
         ):
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = (int(elements) * 2) // 16
-            ws_off, ws_slot_bytes = _ws_region_from_layout(final_offset, quarter_capacity)
+            ws_off, ws_slot_bytes = _ws_region_from_layout(
+                final_offset, quarter_capacity
+            )
             if (
                 int(elements) > 0
                 and int(elements) % 128 == 0
@@ -1087,8 +1182,12 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                 and 1 <= ab <= WS_MAX_BLOCKS
                 and 19 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot_bytes
             ):
-                cu_stream = cuda_stream_from_int_or_current(None if stream is None else cuda_stream_to_int(stream))
-                require_min_compute_sms(ab, stream=cu_stream, owner="PCIe island ws_ro RS")
+                cu_stream = cuda_stream_from_int_or_current(
+                    None if stream is None else cuda_stream_to_int(stream)
+                )
+                require_min_compute_sms(
+                    ab, stream=cu_stream, owner="PCIe island ws_ro RS"
+                )
                 ws_kernel(
                     *(_ptr(Uint32, addr, 16) for addr in slab_addresses),
                     _ptr(Uint32, input_address, 16),
@@ -1102,11 +1201,22 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                 )
                 return
             fallback.run(
-                link, slab_addresses, input_address, output_address,
-                stage_offset, part_offset, final_offset, quarter_capacity,
-                elements, blocks, stream=stream, active_blocks=active_blocks,
-                timing_address=timing_address, timing_calls=timing_calls,
-                timing_blocks=timing_blocks, timing_slices=timing_slices,
+                link,
+                slab_addresses,
+                input_address,
+                output_address,
+                stage_offset,
+                part_offset,
+                final_offset,
+                quarter_capacity,
+                elements,
+                blocks,
+                stream=stream,
+                active_blocks=active_blocks,
+                timing_address=timing_address,
+                timing_calls=timing_calls,
+                timing_blocks=timing_blocks,
+                timing_slices=timing_slices,
             )
 
         return attach_programs(PacketPrograms(run_ws), ws_kernel, fallback)
@@ -1115,7 +1225,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         raise ValueError(f"unsupported island reduce_scatter transport {transport!r}")
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -1123,7 +1233,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -1391,20 +1501,40 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
 @program_cache
 def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
     if transport == "ws_ro":
-        from ._island_ws_cute import WS_FLAG_RESERVE_BYTES, WS_MAX_BLOCKS, get_ws_ag_kernel
+        from ._island_ws_cute import (
+            WS_FLAG_RESERVE_BYTES,
+            WS_MAX_BLOCKS,
+            get_ws_ag_kernel,
+        )
 
         ws_kernel = get_ws_ag_kernel(rank, device_index)
-        fallback = get_all_gather_programs(rank, threads, device_index, transport="sm_local")
+        fallback = get_all_gather_programs(
+            rank, threads, device_index, transport="sm_local"
+        )
 
         def run_ws(
-            link, slab_addresses, input_address, output_address,
-            stage_offset, part_offset, final_offset, quarter_capacity,
-            elements, blocks, stream=None, active_blocks=None,
-            timing_address=0, timing_calls=0, timing_blocks=0, timing_slices=0,
+            link,
+            slab_addresses,
+            input_address,
+            output_address,
+            stage_offset,
+            part_offset,
+            final_offset,
+            quarter_capacity,
+            elements,
+            blocks,
+            stream=None,
+            active_blocks=None,
+            timing_address=0,
+            timing_calls=0,
+            timing_blocks=0,
+            timing_slices=0,
         ):
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = int(elements) * 2
-            ws_off, ws_slot_bytes = _ws_region_from_layout(final_offset, quarter_capacity)
+            ws_off, ws_slot_bytes = _ws_region_from_layout(
+                final_offset, quarter_capacity
+            )
             if (
                 int(elements) > 0
                 and sbytes % 16 == 0
@@ -1412,8 +1542,12 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                 and 1 <= ab <= WS_MAX_BLOCKS
                 and 16 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot_bytes
             ):
-                cu_stream = cuda_stream_from_int_or_current(None if stream is None else cuda_stream_to_int(stream))
-                require_min_compute_sms(ab, stream=cu_stream, owner="PCIe island ws_ro AG")
+                cu_stream = cuda_stream_from_int_or_current(
+                    None if stream is None else cuda_stream_to_int(stream)
+                )
+                require_min_compute_sms(
+                    ab, stream=cu_stream, owner="PCIe island ws_ro AG"
+                )
                 ws_kernel(
                     *(_ptr(Uint32, addr, 16) for addr in slab_addresses),
                     _ptr(Uint32, input_address, 16),
@@ -1427,11 +1561,22 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                 )
                 return
             fallback.run(
-                link, slab_addresses, input_address, output_address,
-                stage_offset, part_offset, final_offset, quarter_capacity,
-                elements, blocks, stream=stream, active_blocks=active_blocks,
-                timing_address=timing_address, timing_calls=timing_calls,
-                timing_blocks=timing_blocks, timing_slices=timing_slices,
+                link,
+                slab_addresses,
+                input_address,
+                output_address,
+                stage_offset,
+                part_offset,
+                final_offset,
+                quarter_capacity,
+                elements,
+                blocks,
+                stream=stream,
+                active_blocks=active_blocks,
+                timing_address=timing_address,
+                timing_calls=timing_calls,
+                timing_blocks=timing_blocks,
+                timing_slices=timing_slices,
             )
 
         return attach_programs(PacketPrograms(run_ws), ws_kernel, fallback)
@@ -1440,7 +1585,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         raise ValueError(f"unsupported island all_gather transport {transport!r}")
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -1448,7 +1593,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -1710,7 +1855,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
     del device_index
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (6,),
         _Rendezvous(6),
         ptr,
@@ -1718,7 +1863,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         (ptr,) * 6,
     )
     rendezvous3 = _compile(
-        "comm.pcie.island_ce.parallel_rendezvous_v3",
+        "comm.pcie.island_ce.parallel_rendezvous_v4",
         (3,),
         _Rendezvous(3),
         ptr,
@@ -1746,7 +1891,7 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
     )
     ptr8_16 = _fake_ptr(Uint8, 16)
     a2a_bulk = _compile(
-        "comm.pcie.hybrid.a2a_4x4_bulk_v2",
+        "comm.pcie.hybrid.a2a_4x4_bulk_v3",
         (rank, 256),
         _A2A4x4Bulk(rank, 256),
         *(ptr8_16 for _ in range(16)),
@@ -1903,5 +2048,10 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         barrier()
 
     return attach_programs(
-        PacketPrograms(run), advance_owner, pack_local, a2a_bulk, rendezvous, rendezvous3
+        PacketPrograms(run),
+        advance_owner,
+        pack_local,
+        a2a_bulk,
+        rendezvous,
+        rendezvous3,
     )

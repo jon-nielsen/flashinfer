@@ -23,7 +23,6 @@ from cutlass import Int32, Int64, Uint32
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.intrinsics.memory import (
-    ld_global_cg_v4_u32,
     ld_global_v4_u32,
     st_global_v4_u32,
 )
@@ -35,6 +34,11 @@ from b12x._lib.utils.device import (
 )
 from b12x._lib.utils.pointers import make_ptr
 
+from ._cute_intrinsics import (
+    flush_and_store_release_sys_u32 as _flush_and_store_release_sys_u32,
+    ld_relaxed_sys_global_v4_u32,
+    st_relaxed_sys_global_v4_u32,
+)
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._island_ro_cute import (
     RO_HEADER_BYTES,
@@ -92,31 +96,81 @@ class _IslandWarpSpecRS:
     @cute.jit
     def __call__(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, out: cute.Pointer,
-        ws_off: Int64, ws_slot_bytes: Int64,
-        s_v4: Int64, sbytes: Int64,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        ws_off: Int64,
+        ws_slot_bytes: Int64,
+        s_v4: Int64,
+        sbytes: Int64,
         active_blocks: Int32,
         stream: cuda.CUstream,
     ) -> None:
         self.kernel(
-            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-            inp, out, ws_off, ws_slot_bytes, s_v4, sbytes,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            out,
+            ws_off,
+            ws_slot_bytes,
+            s_v4,
+            sbytes,
         ).launch(grid=(active_blocks, 1, 1), block=(self._threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, out: cute.Pointer,
-        ws_off: Int64, ws_slot_bytes: Int64,
-        s_v4: Int64, sbytes: Int64,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        ws_off: Int64,
+        ws_slot_bytes: Int64,
+        s_v4: Int64,
+        sbytes: Int64,
     ) -> None:
         slabs = (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -156,7 +210,9 @@ class _IslandWarpSpecRS:
         cta_len = cta_hi - cta_lo
         if cta_len < Int64(0):
             cta_len = Int64(0)
-        chunk_v4 = (cta_len + Int64(self._num_chunks) - Int64(1)) // Int64(self._num_chunks)
+        chunk_v4 = (cta_len + Int64(self._num_chunks) - Int64(1)) // Int64(
+            self._num_chunks
+        )
         mine_own = in_addr + Int64(self._island * 4 + self._lane) * sbytes
 
         for c in cutlass.range_constexpr(self._num_chunks + 2):
@@ -187,7 +243,9 @@ class _IslandWarpSpecRS:
                                 idx = c_lo + Int64(sw_tid)
                                 while idx < c_hi:
                                     off = idx * Int64(16)
-                                    st_global_v4_u32(dst_s + off, *ld_global_v4_u32(src_s + off))
+                                    st_relaxed_sys_global_v4_u32(
+                                        dst_s + off, *ld_global_v4_u32(src_s + off)
+                                    )
                                     idx += ts64
             else:
                 if cutlass.const_expr(1 <= c <= self._num_chunks):
@@ -196,7 +254,9 @@ class _IslandWarpSpecRS:
                             ti = self._island ^ (xi + 1)
                             xpeer = xpeers[xi]
                             mine_in = in_addr + Int64(ti * 4 + self._lane) * sbytes
-                            x_dst = Int64(slabs[xpeer].toint()) + p_off + Int64(xi) * sbytes
+                            x_dst = (
+                                Int64(slabs[xpeer].toint()) + p_off + Int64(xi) * sbytes
+                            )
                             idx = p_lo + Int64(cr_tid)
                             while idx < p_hi:
                                 off = idx * Int64(16)
@@ -206,12 +266,19 @@ class _IslandWarpSpecRS:
                                         ws.append(ld_global_v4_u32(mine_in + off))
                                     else:
                                         ws.append(
-                                            ld_global_cg_v4_u32(
-                                                self_base + s_off + Int64(ti * 4 + p) * sbytes + off
+                                            ld_relaxed_sys_global_v4_u32(
+                                                self_base
+                                                + s_off
+                                                + Int64(ti * 4 + p) * sbytes
+                                                + off
                                             )
                                         )
-                                r0, r1, r2, r3 = _sum4_bf16_v4_exact(ws[0], ws[1], ws[2], ws[3])
-                                st_global_v4_u32(x_dst + off, r0, r1, r2, r3)
+                                r0, r1, r2, r3 = _sum4_bf16_v4_exact(
+                                    ws[0], ws[1], ws[2], ws[3]
+                                )
+                                st_relaxed_sys_global_v4_u32(
+                                    x_dst + off, r0, r1, r2, r3
+                                )
                                 idx += tc64
                 if cutlass.const_expr(c >= 2):
                     idx = u_lo + Int64(cr_local)
@@ -223,8 +290,11 @@ class _IslandWarpSpecRS:
                                 lws.append(ld_global_v4_u32(mine_own + off))
                             else:
                                 lws.append(
-                                    ld_global_cg_v4_u32(
-                                        self_base + s_off + Int64(self._island * 4 + p) * sbytes + off
+                                    ld_relaxed_sys_global_v4_u32(
+                                        self_base
+                                        + s_off
+                                        + Int64(self._island * 4 + p) * sbytes
+                                        + off
                                     )
                                 )
                         loc_r = _sum4_bf16_v4_exact(lws[0], lws[1], lws[2], lws[3])
@@ -235,40 +305,58 @@ class _IslandWarpSpecRS:
                             else:
                                 d_j = self._island ^ j
                                 cws.append(
-                                    ld_global_cg_v4_u32(
-                                        self_base + p_off + Int64(d_j - 1) * sbytes + off
+                                    ld_relaxed_sys_global_v4_u32(
+                                        self_base
+                                        + p_off
+                                        + Int64(d_j - 1) * sbytes
+                                        + off
                                     )
                                 )
-                        f0, f1, f2, f3 = _sum4_bf16_v4_exact(cws[0], cws[1], cws[2], cws[3])
+                        f0, f1, f2, f3 = _sum4_bf16_v4_exact(
+                            cws[0], cws[1], cws[2], cws[3]
+                        )
                         st_global_v4_u32(out_addr + off, f0, f1, f2, f3)
                         idx += crtot64
 
             if cutlass.const_expr(c <= self._num_chunks):
                 _fence_acq_rel_sys()
                 cute.arch.barrier()
-                if tidx == Int32(0):
-                    if cutlass.const_expr(c < self._num_chunks):
+                # All active peer lanes (0..2 = lpeers, 3..5 = xpeers) issue their
+                # non-posted BAR1 flush, flag publish, and flag poll in lockstep.
+                if tidx < Int32(6):
+                    need_l = cutlass.const_expr(c < self._num_chunks)
+                    need_x = cutlass.const_expr(1 <= c <= self._num_chunks)
+                    active = (need_l and tidx < Int32(3)) or (
+                        need_x and tidx >= Int32(3)
+                    )
+                    if active:
+                        peer_base = Int64(0)
+                        off_f = Int64(0)
                         for li in cutlass.range_constexpr(3):
-                            off_f = ((Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(8) + Int64(li)) * Int64(4)
-                            _store_release_sys_u32(Int64(slabs[lpeers[li]].toint()) + flag_base + off_f, tag)
-                    if cutlass.const_expr(1 <= c <= self._num_chunks):
+                            if tidx == Int32(li):
+                                peer_base = Int64(slabs[lpeers[li]].toint())
+                                off_f = (
+                                    (Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx))
+                                    * Int64(8)
+                                    + Int64(li)
+                                ) * Int64(4)
                         for xi in cutlass.range_constexpr(3):
-                            off_f = ((Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(8) + Int64(4 + xi)) * Int64(4)
-                            _store_release_sys_u32(Int64(slabs[xpeers[xi]].toint()) + flag_base + off_f, tag)
-                    if cutlass.const_expr(c < self._num_chunks):
-                        for li in cutlass.range_constexpr(3):
-                            off_f = ((Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(8) + Int64(li)) * Int64(4)
-                            f = self_base + flag_base + off_f
+                            if tidx == Int32(3 + xi):
+                                peer_base = Int64(slabs[xpeers[xi]].toint())
+                                off_f = (
+                                    (Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx))
+                                    * Int64(8)
+                                    + Int64(4 + xi)
+                                ) * Int64(4)
+                        _flush_and_store_release_sys_u32(
+                            peer_base + ws_off + Int64(252),
+                            peer_base + flag_base + off_f,
+                            tag,
+                        )
+                        f = self_base + flag_base + off_f
+                        obs = _load_acquire_sys_u32(f)
+                        while Int32(obs - tag) < Int32(0):
                             obs = _load_acquire_sys_u32(f)
-                            while Int32(obs - tag) < Int32(0):
-                                obs = _load_acquire_sys_u32(f)
-                    if cutlass.const_expr(1 <= c <= self._num_chunks):
-                        for xi in cutlass.range_constexpr(3):
-                            off_f = ((Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(8) + Int64(4 + xi)) * Int64(4)
-                            f = self_base + flag_base + off_f
-                            obs = _load_acquire_sys_u32(f)
-                            while Int32(obs - tag) < Int32(0):
-                                obs = _load_acquire_sys_u32(f)
                 cute.arch.barrier()
                 _fence_acquire_sys()
 
@@ -290,31 +378,81 @@ class _IslandWarpSpecAG:
     @cute.jit
     def __call__(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, out: cute.Pointer,
-        ws_off: Int64, ws_slot_bytes: Int64,
-        s_v4: Int64, sbytes: Int64,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        ws_off: Int64,
+        ws_slot_bytes: Int64,
+        s_v4: Int64,
+        sbytes: Int64,
         active_blocks: Int32,
         stream: cuda.CUstream,
     ) -> None:
         self.kernel(
-            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-            inp, out, ws_off, ws_slot_bytes, s_v4, sbytes,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            out,
+            ws_off,
+            ws_slot_bytes,
+            s_v4,
+            sbytes,
         ).launch(grid=(active_blocks, 1, 1), block=(self._threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, out: cute.Pointer,
-        ws_off: Int64, ws_slot_bytes: Int64,
-        s_v4: Int64, sbytes: Int64,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        ws_off: Int64,
+        ws_slot_bytes: Int64,
+        s_v4: Int64,
+        sbytes: Int64,
     ) -> None:
         slabs = (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -347,7 +485,9 @@ class _IslandWarpSpecAG:
         cta_len = cta_hi - cta_lo
         if cta_len < Int64(0):
             cta_len = Int64(0)
-        chunk_v4 = (cta_len + Int64(self._num_chunks) - Int64(1)) // Int64(self._num_chunks)
+        chunk_v4 = (cta_len + Int64(self._num_chunks) - Int64(1)) // Int64(
+            self._num_chunks
+        )
 
         idx0 = cta_lo + Int64(tidx)
         own_out = out_addr + Int64(self._rank) * sbytes
@@ -371,11 +511,17 @@ class _IslandWarpSpecAG:
                 if cutlass.const_expr(c < self._num_chunks):
                     for xi in cutlass.range_constexpr(3):
                         if role == Int32(xi):
-                            dst_x = Int64(slabs[xpeers[xi]].toint()) + data_off + Int64(self._rank) * sbytes
+                            dst_x = (
+                                Int64(slabs[xpeers[xi]].toint())
+                                + data_off
+                                + Int64(self._rank) * sbytes
+                            )
                             idx = c_lo + Int64(rtid)
                             while idx < c_hi:
                                 off = idx * Int64(16)
-                                st_global_v4_u32(dst_x + off, *ld_global_v4_u32(in_addr + off))
+                                st_relaxed_sys_global_v4_u32(
+                                    dst_x + off, *ld_global_v4_u32(in_addr + off)
+                                )
                                 idx += tpp64
                 if cutlass.const_expr(c > 0):
                     for xi in cutlass.range_constexpr(3):
@@ -386,7 +532,10 @@ class _IslandWarpSpecAG:
                             idx = p_lo + Int64(rtid)
                             while idx < p_hi:
                                 off = idx * Int64(16)
-                                st_global_v4_u32(dst_o + off, *ld_global_cg_v4_u32(src_x + off))
+                                st_global_v4_u32(
+                                    dst_o + off,
+                                    *ld_relaxed_sys_global_v4_u32(src_x + off),
+                                )
                                 idx += tpp64
             else:
                 for li in cutlass.range_constexpr(3):
@@ -397,7 +546,9 @@ class _IslandWarpSpecAG:
                             idx = c_lo + Int64(rtid)
                             while idx < c_hi:
                                 off = idx * Int64(16)
-                                st_global_v4_u32(dst_own + off, *ld_global_v4_u32(in_addr + off))
+                                st_relaxed_sys_global_v4_u32(
+                                    dst_own + off, *ld_global_v4_u32(in_addr + off)
+                                )
                                 idx += tpp64
                         if cutlass.const_expr(c > 0):
                             for xi in cutlass.range_constexpr(3):
@@ -407,42 +558,97 @@ class _IslandWarpSpecAG:
                                 idx = p_lo + Int64(rtid)
                                 while idx < p_hi:
                                     off = idx * Int64(16)
-                                    st_global_v4_u32(dst_f + off, *ld_global_cg_v4_u32(src_x + off))
+                                    st_relaxed_sys_global_v4_u32(
+                                        dst_f + off,
+                                        *ld_relaxed_sys_global_v4_u32(src_x + off),
+                                    )
                                     idx += tpp64
 
             _fence_acq_rel_sys()
             cute.arch.barrier()
-            if tidx == Int32(0):
-                if cutlass.const_expr(c < self._num_chunks):
+            # All 6 peer lanes (0..2 = xpeers, 3..5 = lpeers) flush BAR1, publish,
+            # and poll in lockstep without per-peer control-flow duplication.
+            if tidx < Int32(6):
+                has_c = cutlass.const_expr(c < self._num_chunks)
+                has_pc = cutlass.const_expr(c > 0)
+                active = (has_c and tidx < Int32(3)) or (
+                    (has_c or has_pc) and tidx >= Int32(3)
+                )
+                if active:
+                    peer_base = Int64(0)
                     for xi in cutlass.range_constexpr(3):
-                        off_f = ((Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12) + Int64(xi)) * Int64(4)
-                        _store_release_sys_u32(Int64(slabs[xpeers[xi]].toint()) + flag_base + off_f, tag)
+                        if tidx == Int32(xi):
+                            peer_base = Int64(slabs[xpeers[xi]].toint())
                     for li in cutlass.range_constexpr(3):
-                        off_f = ((Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12) + Int64(3 + li)) * Int64(4)
-                        _store_release_sys_u32(Int64(slabs[lpeers[li]].toint()) + flag_base + off_f, tag)
-                if cutlass.const_expr(c > 0):
-                    for li in cutlass.range_constexpr(3):
-                        off_f = ((Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12) + Int64(6 + li)) * Int64(4)
-                        _store_release_sys_u32(Int64(slabs[lpeers[li]].toint()) + flag_base + off_f, tag)
-                if cutlass.const_expr(c < self._num_chunks):
-                    for xi in cutlass.range_constexpr(3):
-                        off_f = ((Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12) + Int64(xi)) * Int64(4)
-                        f = self_base + flag_base + off_f
-                        obs = _load_acquire_sys_u32(f)
-                        while Int32(obs - tag) < Int32(0):
-                            obs = _load_acquire_sys_u32(f)
-                if cutlass.const_expr(c > 0):
-                    for li in cutlass.range_constexpr(3):
-                        off_f1 = ((Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12) + Int64(3 + li)) * Int64(4)
-                        f1 = self_base + flag_base + off_f1
+                        if tidx == Int32(3 + li):
+                            peer_base = Int64(slabs[lpeers[li]].toint())
+                    is_x = tidx < Int32(3)
+                    p_idx = Int64(tidx) if is_x else Int64(tidx - Int32(3))
+                    if cutlass.const_expr(c < self._num_chunks):
+                        send_off = (
+                            (Int64(c) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12)
+                            + (p_idx if is_x else Int64(3) + p_idx)
+                        ) * Int64(4)
+                        _flush_and_store_release_sys_u32(
+                            peer_base + ws_off + Int64(252),
+                            peer_base + flag_base + send_off,
+                            tag,
+                        )
+                        if cutlass.const_expr(c > 0):
+                            if not is_x:
+                                send_off2 = (
+                                    (Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx))
+                                    * Int64(12)
+                                    + Int64(6)
+                                    + p_idx
+                                ) * Int64(4)
+                                _store_release_sys_u32(
+                                    peer_base + flag_base + send_off2, tag
+                                )
+                    else:
+                        send_off2 = (
+                            (Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12)
+                            + Int64(6)
+                            + p_idx
+                        ) * Int64(4)
+                        _flush_and_store_release_sys_u32(
+                            peer_base + ws_off + Int64(252),
+                            peer_base + flag_base + send_off2,
+                            tag,
+                        )
+                    need_wait = (has_c and is_x) or (has_pc and (not is_x))
+                    if need_wait:
+                        wait_c = Int64(c) if is_x else Int64(pc)
+                        wait_slot = p_idx if is_x else Int64(3) + p_idx
+                        f1 = (
+                            self_base
+                            + flag_base
+                            + (
+                                (wait_c * Int64(WS_MAX_BLOCKS) + Int64(bidx))
+                                * Int64(12)
+                                + wait_slot
+                            )
+                            * Int64(4)
+                        )
                         obs1 = _load_acquire_sys_u32(f1)
                         while Int32(obs1 - tag) < Int32(0):
                             obs1 = _load_acquire_sys_u32(f1)
-                        off_f2 = ((Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx)) * Int64(12) + Int64(6 + li)) * Int64(4)
-                        f2 = self_base + flag_base + off_f2
-                        obs2 = _load_acquire_sys_u32(f2)
-                        while Int32(obs2 - tag) < Int32(0):
-                            obs2 = _load_acquire_sys_u32(f2)
+                        if cutlass.const_expr(c > 0):
+                            if not is_x:
+                                f2 = (
+                                    self_base
+                                    + flag_base
+                                    + (
+                                        (Int64(pc) * Int64(WS_MAX_BLOCKS) + Int64(bidx))
+                                        * Int64(12)
+                                        + Int64(6)
+                                        + p_idx
+                                    )
+                                    * Int64(4)
+                                )
+                                obs2 = _load_acquire_sys_u32(f2)
+                                while Int32(obs2 - tag) < Int32(0):
+                                    obs2 = _load_acquire_sys_u32(f2)
             cute.arch.barrier()
             _fence_acquire_sys()
 
@@ -456,7 +662,9 @@ class _IslandWarpSpecAG:
                         idx = p_lo + Int64(tidx)
                         while idx < p_hi:
                             off = idx * Int64(16)
-                            st_global_v4_u32(dst_o + off, *ld_global_cg_v4_u32(src_s + off))
+                            st_global_v4_u32(
+                                dst_o + off, *ld_relaxed_sys_global_v4_u32(src_s + off)
+                            )
                             idx += thr64
 
         _ro_exit_slot(self_base, ws_off, gen, tidx)
@@ -475,7 +683,9 @@ def get_ws_rs_kernel(rank: int, device_index: int):
         Int64(16),
         Int32(32),
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.island_ws.rs", 1, (rank, 2, 1, 16)),
+        compile_spec=KernelCompileSpec.from_key(
+            "comm.pcie.island_ws.rs", 4, (rank, 2, 1, 16)
+        ),
     )
 
 
@@ -492,5 +702,7 @@ def get_ws_ag_kernel(rank: int, device_index: int):
         Int64(16),
         Int32(32),
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.island_ws.ag", 1, (rank, 2, 8)),
+        compile_spec=KernelCompileSpec.from_key(
+            "comm.pcie.island_ws.ag", 4, (rank, 2, 8)
+        ),
     )

@@ -693,8 +693,8 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                     baddr = _add_u64_opaque(
                         self_stg.toint(), inc_r * Int64(packs_per_head) * Int64(16)
                     )
-                    w0 = ld_global_cg_v4_u32(baddr + Int64(lane) * Int64(16))
-                    w1 = ld_global_cg_v4_u32(
+                    w0 = ld_relaxed_sys_global_v4_u32(baddr + Int64(lane) * Int64(16))
+                    w1 = ld_relaxed_sys_global_v4_u32(
                         baddr + Int64(lane + Int32(32)) * Int64(16)
                     )
                 for pair in cutlass.range_constexpr(4):
@@ -934,8 +934,8 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 base6_addr = _add_u64_opaque(
                     self_stg.toint(), slot6_row * Int64(packs_per_head) * Int64(16)
                 )
-                w0 = ld_global_cg_v4_u32(base6_addr + Int64(lane) * Int64(16))
-                w1 = ld_global_cg_v4_u32(
+                w0 = ld_relaxed_sys_global_v4_u32(base6_addr + Int64(lane) * Int64(16))
+                w1 = ld_relaxed_sys_global_v4_u32(
                     base6_addr + Int64(lane + Int32(32)) * Int64(16)
                 )
                 for pair in cutlass.range_constexpr(4):
@@ -1525,7 +1525,9 @@ class _LseReduceScatterLaunch(_DCPA2ABase):
                 for source_index in cutlass.range_constexpr(self._world_size):
                     normalized_weight = weights[source_index] * inv_weight_sum
                     if normalized_weight != Float32(0.0):
-                        words = ld_global_cg_v4_u32(source_addresses[source_index])
+                        words = ld_relaxed_sys_global_v4_u32(
+                            source_addresses[source_index]
+                        )
                         for pair in cutlass.range_constexpr(4):
                             lo, hi = self._unpack_pair(words[pair])
                             accum[pair * 2] = _fma_rn_f32(
@@ -3112,7 +3114,7 @@ def _get_compiled_lse_reduce_scatter(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.lse_reduce_scatter",
-            46,
+            47,
             cache_key,
             labels=(
                 "world_size",
