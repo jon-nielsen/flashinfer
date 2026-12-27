@@ -316,46 +316,133 @@ def _validate_csr_contents(
     return out_rows, out_cols
 
 
-_VALIDATED_CSR_LOCK = threading.Lock()
-_VALIDATED_CSR_CACHE: dict[
-    tuple[int, int, int],
-    tuple[weakref.ref, weakref.ref, weakref.ref, tuple[object, ...]],
-] = {}
+# Process-wide shared registry so ``b12x.gemm.bf12_csr_gemv._weight`` and
+# ``flashinfer.experimental.b12x.gemm.bf12_csr_gemv._weight`` never split the
+# validated CSR certificate cache when imported under both module paths.
+_VALIDATED_CSR_LOCK, _VALIDATED_CSR_CACHE, _VALIDATED_CSR_PTR_INDEX = (
+    sys.__dict__.setdefault(
+        "_b12x_bf12_csr_validated_registry",
+        (threading.RLock(), {}, {}),
+    )
+)
 
 
-def _csr_cache_fingerprint(
-    packed_dense: torch.Tensor,
-    csr_row_ptr: torch.Tensor,
-    csr_col_val: torch.Tensor,
+@dataclass(slots=True)
+class _ValidatedCSREntry:
+    """Validated BF12+CSR certificate bound to live CUDA storage lifetimes.
+
+    For PyTorch-owned CUDA storages, weakref eviction on ``UntypedStorage``
+    prevents stale certificates from surviving allocator reuse. Callers that
+    recycle non-owning external storage pools must still call ``validate_csr()``
+    (or ``_evict_csr_validated``) before reusing a previously validated address.
+    """
+
+    token: object
+    ptr_key: tuple[torch.device, int, int, int]
+    allow_unseen_aliases: bool
+    owner_wrefs: tuple[weakref.ref, weakref.ref, weakref.ref]
+    orig_wrefs: tuple[weakref.ref, weakref.ref, weakref.ref]
+    orig_versions: tuple[int, int, int]
+    seen_tensors: tuple[
+        dict[int, tuple[weakref.ref, int]],
+        dict[int, tuple[weakref.ref, int]],
+        dict[int, tuple[weakref.ref, int]],
+    ]
+
+
+def _csr_cache_keys(
+    packed_dense: object,
+    csr_row_ptr: object,
+    csr_col_val: object,
     n: int,
     k: int,
-) -> tuple[object, ...] | None:
+    *,
+    check_inference: bool = True,
+) -> (
+    tuple[
+        tuple[
+            torch.device,
+            int,
+            tuple[int, ...],
+            int,
+            tuple[int, ...],
+            int,
+            tuple[int, ...],
+            int,
+            int,
+        ],
+        tuple[torch.device, int, int, int],
+    ]
+    | None
+):
     # Only cache CUDA tensors: CPU storage never launches the CUDA kernel and
     # can be mutated externally through NumPy views without changing _version.
+    if not (
+        isinstance(packed_dense, torch.Tensor)
+        and isinstance(csr_row_ptr, torch.Tensor)
+        and isinstance(csr_col_val, torch.Tensor)
+    ):
+        return None
+    device = packed_dense.device
     if (
-        packed_dense.device.type != "cuda"
+        device.type != "cuda"
+        or csr_row_ptr.device != device
+        or csr_col_val.device != device
         or is_fake(packed_dense)
-        or packed_dense.is_inference()
+        or is_fake(csr_row_ptr)
+        or is_fake(csr_col_val)
+    ):
+        return None
+    if check_inference and (
+        packed_dense.is_inference()
         or csr_row_ptr.is_inference()
         or csr_col_val.is_inference()
     ):
         return None
-    return (
-        packed_dense.device,
-        int(packed_dense.untyped_storage().data_ptr()),
-        int(packed_dense.data_ptr()),
+    pd_ptr = int(packed_dense.data_ptr())
+    rp_ptr = int(csr_row_ptr.data_ptr())
+    cv_ptr = int(csr_col_val.data_ptr())
+    key = (
+        device,
+        pd_ptr,
         tuple(packed_dense.shape),
-        int(packed_dense._version),
-        int(csr_row_ptr.untyped_storage().data_ptr()),
-        int(csr_row_ptr.data_ptr()),
+        rp_ptr,
         tuple(csr_row_ptr.shape),
-        int(csr_row_ptr._version),
-        int(csr_col_val.untyped_storage().data_ptr()),
-        int(csr_col_val.data_ptr()),
+        cv_ptr,
         tuple(csr_col_val.shape),
-        int(csr_col_val._version),
         int(n),
         int(k),
+    )
+    ptr_key = (device, pd_ptr, rp_ptr, cv_ptr)
+    return key, ptr_key
+
+
+def _csr_ptr_key(
+    packed_dense: object,
+    csr_row_ptr: object,
+    csr_col_val: object,
+) -> tuple[torch.device, int, int, int] | None:
+    if not (
+        isinstance(packed_dense, torch.Tensor)
+        and isinstance(csr_row_ptr, torch.Tensor)
+        and isinstance(csr_col_val, torch.Tensor)
+    ):
+        return None
+    device = packed_dense.device
+    if (
+        device.type != "cuda"
+        or csr_row_ptr.device != device
+        or csr_col_val.device != device
+        or is_fake(packed_dense)
+        or is_fake(csr_row_ptr)
+        or is_fake(csr_col_val)
+    ):
+        return None
+    return (
+        device,
+        int(packed_dense.data_ptr()),
+        int(csr_row_ptr.data_ptr()),
+        int(csr_col_val.data_ptr()),
     )
 
 
@@ -753,14 +840,56 @@ def _validation_stream_context(
     return _stream_context_from_int(device, raw_int)
 
 
+def _remove_cached_csr_entry_locked(
+    key: tuple[object, ...],
+    *,
+    expected_token: object | None = None,
+) -> None:
+    current = _VALIDATED_CSR_CACHE.get(key)
+    if current is None:
+        return
+    if expected_token is not None and current.token is not expected_token:
+        return
+    _VALIDATED_CSR_CACHE.pop(key, None)
+    bucket = _VALIDATED_CSR_PTR_INDEX.get(current.ptr_key)
+    if bucket is not None:
+        bucket.discard(key)
+        if not bucket and _VALIDATED_CSR_PTR_INDEX.get(current.ptr_key) is bucket:
+            _VALIDATED_CSR_PTR_INDEX.pop(current.ptr_key, None)
+
+
 def _evict_csr_validated(
     packed_dense: torch.Tensor,
     csr_row_ptr: torch.Tensor,
     csr_col_val: torch.Tensor,
 ) -> None:
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
+    ptr_key = _csr_ptr_key(packed_dense, csr_row_ptr, csr_col_val)
+    if ptr_key is None:
+        return
     with _VALIDATED_CSR_LOCK:
-        _VALIDATED_CSR_CACHE.pop(key, None)
+        bucket = _VALIDATED_CSR_PTR_INDEX.pop(ptr_key, None)
+        if not bucket:
+            return
+        for key in tuple(bucket):
+            _VALIDATED_CSR_CACHE.pop(key, None)
+
+
+def _track_seen_csr_tensor(
+    seen_map: dict[int, tuple[weakref.ref, int]],
+    tensor: torch.Tensor,
+    version: int,
+) -> None:
+    tid = id(tensor)
+
+    def _drop_seen(ref, _seen=seen_map, _tid=tid):
+        with _VALIDATED_CSR_LOCK:
+            rec = _seen.get(_tid)
+            if rec is not None and rec[0] is ref:
+                del _seen[_tid]
+
+    wref = weakref.ref(tensor, _drop_seen)
+    with _VALIDATED_CSR_LOCK:
+        seen_map[tid] = (wref, version)
 
 
 def _is_csr_cached_valid(
@@ -770,21 +899,44 @@ def _is_csr_cached_valid(
     n: int,
     k: int,
 ) -> bool:
-    fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    keys = _csr_cache_keys(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if keys is None:
         return False
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
+    key, _ = keys
     with _VALIDATED_CSR_LOCK:
         entry = _VALIDATED_CSR_CACHE.get(key)
-    if entry is None:
-        return False
-    w_pd, w_rp, w_cv, cached_fp = entry
-    return (
-        w_pd() is packed_dense
-        and w_rp() is csr_row_ptr
-        and w_cv() is csr_col_val
-        and cached_fp == fp
-    )
+        if entry is None:
+            return False
+        if any(wref() is None for wref in entry.owner_wrefs):
+            _remove_cached_csr_entry_locked(key, expected_token=entry.token)
+            return False
+        tensors = (packed_dense, csr_row_ptr, csr_col_val)
+        to_track: list[tuple[int, torch.Tensor]] = []
+        for idx, inc in enumerate(tensors):
+            orig_t = entry.orig_wrefs[idx]()
+            orig_ver = entry.orig_versions[idx]
+            if orig_t is not None and int(orig_t._version) != orig_ver:
+                return False
+            inc_ver = int(inc._version)
+            rec = entry.seen_tensors[idx].get(id(inc))
+            if rec is not None and rec[0]() is inc:
+                if inc_ver != rec[1]:
+                    return False
+                continue
+            if not entry.allow_unseen_aliases:
+                return False
+            # Brand-new unseen TensorImpl wrapping the live validated storage
+            # (e.g., AOTInductor C++ wrapper or torch.from_dlpack): only accept
+            # _version == 0 (never mutated since creation), since _version >= 1
+            # is indistinguishable from an in-place overwrite of a _version == 0
+            # alias. Callers using empty(0).set_() must validate that alias
+            # before graph capture so it is recorded in seen_tensors.
+            if inc_ver != 0:
+                return False
+            to_track.append((idx, inc))
+    for idx, inc in to_track:
+        _track_seen_csr_tensor(entry.seen_tensors[idx], inc, 0)
+    return True
 
 
 def _record_validated_csr(
@@ -794,23 +946,79 @@ def _record_validated_csr(
     n: int,
     k: int,
 ) -> None:
-    fp = _csr_cache_fingerprint(packed_dense, csr_row_ptr, csr_col_val, n, k)
-    if fp is None:
+    keys = _csr_cache_keys(packed_dense, csr_row_ptr, csr_col_val, n, k)
+    if keys is None:
         return
-    key = (id(packed_dense), id(csr_row_ptr), id(csr_col_val))
+    key, ptr_key = keys
+    token = object()
 
-    def _evict(_ref, k_evict=key):
+    def _evict(_ref, k_evict=key, tok=token):
         with _VALIDATED_CSR_LOCK:
-            _VALIDATED_CSR_CACHE.pop(k_evict, None)
+            _remove_cached_csr_entry_locked(k_evict, expected_token=tok)
 
-    entry = (
-        weakref.ref(packed_dense, _evict),
-        weakref.ref(csr_row_ptr, _evict),
-        weakref.ref(csr_col_val, _evict),
-        fp,
+    tensors = (packed_dense, csr_row_ptr, csr_col_val)
+    storages = (
+        packed_dense.untyped_storage(),
+        csr_row_ptr.untyped_storage(),
+        csr_col_val.untyped_storage(),
+    )
+    try:
+        owner_wrefs = (
+            weakref.ref(storages[0], _evict),
+            weakref.ref(storages[1], _evict),
+            weakref.ref(storages[2], _evict),
+        )
+        allow_unseen_aliases = True
+    except TypeError:
+        owner_wrefs = (
+            weakref.ref(packed_dense, _evict),
+            weakref.ref(csr_row_ptr, _evict),
+            weakref.ref(csr_col_val, _evict),
+        )
+        allow_unseen_aliases = False
+
+    orig_versions = (
+        int(packed_dense._version),
+        int(csr_row_ptr._version),
+        int(csr_col_val._version),
+    )
+    orig_wrefs = (
+        weakref.ref(packed_dense),
+        weakref.ref(csr_row_ptr),
+        weakref.ref(csr_col_val),
+    )
+    seen_tensors: tuple[
+        dict[int, tuple[weakref.ref, int]],
+        dict[int, tuple[weakref.ref, int]],
+        dict[int, tuple[weakref.ref, int]],
+    ] = ({}, {}, {})
+    for idx, t in enumerate(tensors):
+        tid = id(t)
+        smap = seen_tensors[idx]
+
+        def _drop_seen(ref, _seen=smap, _tid=tid):
+            with _VALIDATED_CSR_LOCK:
+                rec = _seen.get(_tid)
+                if rec is not None and rec[0] is ref:
+                    del _seen[_tid]
+
+        smap[tid] = (weakref.ref(t, _drop_seen), orig_versions[idx])
+
+    entry = _ValidatedCSREntry(
+        token=token,
+        ptr_key=ptr_key,
+        allow_unseen_aliases=allow_unseen_aliases,
+        owner_wrefs=owner_wrefs,
+        orig_wrefs=orig_wrefs,
+        orig_versions=orig_versions,
+        seen_tensors=seen_tensors,
     )
     with _VALIDATED_CSR_LOCK:
+        old = _VALIDATED_CSR_CACHE.get(key)
+        if old is not None and old.ptr_key != ptr_key:
+            _remove_cached_csr_entry_locked(key, expected_token=old.token)
         _VALIDATED_CSR_CACHE[key] = entry
+        _VALIDATED_CSR_PTR_INDEX.setdefault(ptr_key, set()).add(key)
 
 
 def _ensure_csr_validated_raw(

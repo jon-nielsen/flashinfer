@@ -2777,3 +2777,243 @@ def test_cuda_torch_compile_fullgraph_dynamic_alloc_and_out() -> None:
             assert ret_inf is y_out_inf
             assert 1 <= (y_out_inf._version - v0_inf) <= 2
             assert torch.allclose(y_out_inf, ref, atol=1e-3, rtol=1e-3)
+
+
+def test_bf12_csr_cache_shared_registry_and_reentrant_eviction():
+    """CPU regression test: dual module import aliases share one CSR validation
+    registry, and re-entrant RLock eviction never deadlocks or mutates a dict
+    under iteration."""
+    import importlib
+
+    alt_weight_mod = importlib.import_module(
+        "flashinfer.experimental.b12x.gemm.bf12_csr_gemv._weight"
+    )
+    assert alt_weight_mod._VALIDATED_CSR_LOCK is weight_mod._VALIDATED_CSR_LOCK
+    assert alt_weight_mod._VALIDATED_CSR_CACHE is weight_mod._VALIDATED_CSR_CACHE
+    assert (
+        alt_weight_mod._VALIDATED_CSR_PTR_INDEX is weight_mod._VALIDATED_CSR_PTR_INDEX
+    )
+
+    # Confirm lock is re-entrant (RLock) and nested eviction while holding the
+    # lock neither deadlocks nor raises RuntimeError on dict mutation.
+    fake_ptr_key = (torch.device("cuda", 0), 101, 202, 303)
+    fake_key = (
+        torch.device("cuda", 0),
+        101,
+        (1, 1, 3072),
+        202,
+        (17,),
+        303,
+        (0,),
+        16,
+        128,
+    )
+    tok = object()
+
+    class _DummyRef:
+        def __call__(self):
+            return object()
+
+    dummy_entry = weight_mod._ValidatedCSREntry(
+        token=tok,
+        ptr_key=fake_ptr_key,
+        allow_unseen_aliases=True,
+        owner_wrefs=(_DummyRef(), _DummyRef(), _DummyRef()),
+        orig_wrefs=(_DummyRef(), _DummyRef(), _DummyRef()),
+        orig_versions=(0, 0, 0),
+        seen_tensors=({}, {}, {}),
+    )
+    try:
+        with weight_mod._VALIDATED_CSR_LOCK:
+            weight_mod._VALIDATED_CSR_CACHE[fake_key] = dummy_entry
+            weight_mod._VALIDATED_CSR_PTR_INDEX.setdefault(fake_ptr_key, set()).add(
+                fake_key
+            )
+            # Re-entrant acquisition + token-checked removal while lock is held.
+            weight_mod._remove_cached_csr_entry_locked(
+                fake_key, expected_token=object()
+            )
+            assert fake_key in weight_mod._VALIDATED_CSR_CACHE
+            weight_mod._remove_cached_csr_entry_locked(fake_key, expected_token=tok)
+            assert fake_key not in weight_mod._VALIDATED_CSR_CACHE
+            assert fake_ptr_key not in weight_mod._VALIDATED_CSR_PTR_INDEX
+    finally:
+        with weight_mod._VALIDATED_CSR_LOCK:
+            weight_mod._remove_cached_csr_entry_locked(fake_key, expected_token=tok)
+
+
+def test_bf12_csr_alias_cache_soundness_and_capture():
+    """CUDA regression test for address-keyed BF12+CSR cache soundness:
+    - unmutated zero-copy DLPack aliases (_version == 0) hit inside CUDA graph capture;
+    - 1x in-place alias mutation invalidates without requiring explicit validate_csr();
+    - mutating an already-observed alias invalidates;
+    - GC'ing the original Tensor while storage stays alive preserves hits for unmutated
+      aliases and still rejects mutated aliases (including non-zero-offset slices);
+    - freeing storage evicts the cache entry via storage weakref;
+    - set_()-constructed aliases (_version == 1) miss until explicitly validated."""
+    import gc
+
+    require_b12x()
+    device = torch.device("cuda")
+    n, k = 16, 128
+
+    # Construct BF16 weight with >= 16 distinct non-zero exponents (> 15 LUT slots)
+    # so CSR outliers are guaranteed (nnz > 0) and zeroing csr_row_ptr is invalid.
+    u16_row = torch.tensor(
+        [((100 + (c % 20)) << 7) | 0x0001 for c in range(k)],
+        dtype=torch.uint16,
+        device=device,
+    )
+    u16 = u16_row.unsqueeze(0).expand(n, k).contiguous()
+    w_bf16 = u16.view(torch.bfloat16).contiguous()
+    x = torch.randn((1, k), device=device, dtype=torch.bfloat16)
+
+    # (a) Fresh unmutated DLPack alias (_version == 0) hits inside CUDA graph capture.
+    w = pack_bf12_csr_weight(w_bf16)
+    assert w.nnz > 0
+    ref_out = bf12_csr_gemv(x, w, output_dtype=torch.float32)
+    dl_pd = torch.from_dlpack(w.packed_dense)
+    dl_rp = torch.from_dlpack(w.csr_row_ptr)
+    dl_cv = torch.from_dlpack(w.csr_col_val)
+    assert dl_pd._version == 0 and dl_rp._version == 0 and dl_cv._version == 0
+    assert weight_mod._is_csr_cached_valid(dl_pd, dl_rp, dl_cv, n, k)
+    w_dl = BF12CSRWeight.from_tensors(
+        dl_pd,
+        dl_rp,
+        dl_cv,
+        exp_lut=w.exp_lut,
+        out_features=n,
+        in_features=k,
+        validate_csr=False,
+    )
+    out_cap = torch.empty((1, n), device=device, dtype=torch.float32)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        bf12_csr_gemv(x, w_dl, output_dtype=torch.float32, out=out_cap)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.allclose(out_cap, ref_out, atol=1e-4, rtol=1e-4)
+
+    # (b) Previously observed alias mutated 1x must invalidate immediately.
+    dl_rp.zero_()
+    assert dl_rp._version == 1
+    assert not weight_mod._is_csr_cached_valid(dl_pd, dl_rp, dl_cv, n, k)
+
+    # (c) Brand-new DLPack alias mutated 1x BEFORE ever being seen (without calling
+    # validate_csr() first) must miss and fail eagerly & under capture.
+    w2 = pack_bf12_csr_weight(w_bf16)
+    fresh_pd = torch.from_dlpack(w2.packed_dense)
+    fresh_rp = torch.from_dlpack(w2.csr_row_ptr)
+    fresh_cv = torch.from_dlpack(w2.csr_col_val)
+    fresh_rp.zero_()
+    assert fresh_rp._version == 1
+    assert not weight_mod._is_csr_cached_valid(fresh_pd, fresh_rp, fresh_cv, n, k)
+    w2_bad = BF12CSRWeight.from_tensors(
+        fresh_pd,
+        fresh_rp,
+        fresh_cv,
+        exp_lut=w2.exp_lut,
+        out_features=n,
+        in_features=k,
+        validate_csr=False,
+    )
+    with pytest.raises(ValueError, match="must be zero-padded"):
+        bf12_csr_gemv(x, w2_bad, output_dtype=torch.float32)
+
+    # (d) Original Tensor GC'd while UntypedStorage stays alive (including non-zero-offset
+    # slice): unmutated _version==0 alias still hits; mutated alias (_version==1 or 100) misses.
+    w3 = pack_bf12_csr_weight(w_bf16)
+    big_rp = torch.zeros(n + 1 + 64, dtype=torch.int32, device=device)
+    rp_slice = big_rp[32 : 32 + n + 1]
+    rp_slice.copy_(w3.csr_row_ptr)
+    w3_off = BF12CSRWeight.from_tensors(
+        w3.packed_dense.clone(),
+        rp_slice,
+        w3.csr_col_val.clone(),
+        exp_lut=w3.exp_lut,
+        out_features=n,
+        in_features=k,
+        validate_csr=True,
+    )
+    # Keep backing storages alive via separate references, then drop original Tensor wrappers.
+    pd_st = w3_off.packed_dense.untyped_storage()
+    cv_st = w3_off.csr_col_val.untyped_storage()
+    dl3_pd = torch.from_dlpack(w3_off.packed_dense)
+    dl3_rp = torch.from_dlpack(w3_off.csr_row_ptr)
+    dl3_cv = torch.from_dlpack(w3_off.csr_col_val)
+    dl3_rp_mut = torch.from_dlpack(w3_off.csr_row_ptr)
+    del rp_slice, w3_off
+    gc.collect()
+    assert pd_st is not None and cv_st is not None
+    # Unmutated fresh alias hits even though original Tensor was GC'd (pack_bf12_csr_weight
+    # leaves orig_ver >= 1 while dl3_* have _version == 0).
+    assert weight_mod._is_csr_cached_valid(dl3_pd, dl3_rp, dl3_cv, n, k)
+    # Mutated alias on the GC'd non-zero-offset slice must still miss (no version bypass).
+    dl3_rp_mut.zero_()
+    assert not weight_mod._is_csr_cached_valid(dl3_pd, dl3_rp_mut, dl3_cv, n, k)
+    for _ in range(99):
+        dl3_rp_mut.zero_()
+    assert dl3_rp_mut._version == 100
+    assert not weight_mod._is_csr_cached_valid(dl3_pd, dl3_rp_mut, dl3_cv, n, k)
+
+    # (e) Mutating live orig_t invalidates even a brand-new _version==0 DLPack alias.
+    w4 = pack_bf12_csr_weight(w_bf16)
+    w4.csr_row_ptr.zero_()
+    dl4_pd = torch.from_dlpack(w4.packed_dense)
+    dl4_rp = torch.from_dlpack(w4.csr_row_ptr)
+    dl4_cv = torch.from_dlpack(w4.csr_col_val)
+    assert dl4_rp._version == 0
+    assert not weight_mod._is_csr_cached_valid(dl4_pd, dl4_rp, dl4_cv, n, k)
+
+    # (f) set_()-constructed alias (_version == 1) misses until explicitly validated,
+    # then both it and subsequent _version==0 aliases hit inside CUDA graph capture.
+    w5 = pack_bf12_csr_weight(w_bf16)
+    set_pd = torch.empty(0, dtype=torch.uint8, device=device).set_(
+        w5.packed_dense.untyped_storage(),
+        0,
+        w5.packed_dense.shape,
+        w5.packed_dense.stride(),
+    )
+    set_rp = torch.empty(0, dtype=torch.int32, device=device).set_(
+        w5.csr_row_ptr.untyped_storage(),
+        0,
+        w5.csr_row_ptr.shape,
+        w5.csr_row_ptr.stride(),
+    )
+    set_cv = torch.empty(0, dtype=torch.uint32, device=device).set_(
+        w5.csr_col_val.untyped_storage(),
+        0,
+        w5.csr_col_val.shape,
+        w5.csr_col_val.stride(),
+    )
+    assert set_pd._version == 1
+    assert not weight_mod._is_csr_cached_valid(set_pd, set_rp, set_cv, n, k)
+    w5_set = BF12CSRWeight.from_tensors(
+        set_pd,
+        set_rp,
+        set_cv,
+        exp_lut=w5.exp_lut,
+        out_features=n,
+        in_features=k,
+        validate_csr=True,
+    )
+    assert weight_mod._is_csr_cached_valid(set_pd, set_rp, set_cv, n, k)
+    assert weight_mod._is_csr_cached_valid(
+        torch.from_dlpack(w5_set.packed_dense),
+        torch.from_dlpack(w5_set.csr_row_ptr),
+        torch.from_dlpack(w5_set.csr_col_val),
+        n,
+        k,
+    )
+
+    # (g) Freeing all references to backing storages evicts the cache entry via storage weakref.
+    w6 = pack_bf12_csr_weight(w_bf16)
+    key6, ptr_key6 = weight_mod._csr_cache_keys(
+        w6.packed_dense, w6.csr_row_ptr, w6.csr_col_val, n, k
+    )
+    assert key6 in weight_mod._VALIDATED_CSR_CACHE
+    assert ptr_key6 in weight_mod._VALIDATED_CSR_PTR_INDEX
+    del w6
+    gc.collect()
+    assert key6 not in weight_mod._VALIDATED_CSR_CACHE
+    assert ptr_key6 not in weight_mod._VALIDATED_CSR_PTR_INDEX
