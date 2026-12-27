@@ -1,7 +1,6 @@
 """Eight-batch TP16 island reduction using local SM writes and cross-root DMA."""
 
 from functools import partial
-import os
 from weakref import finalize
 
 import cuda.bindings.driver as cuda
@@ -52,14 +51,15 @@ from ._island_rs_cute import (
     pack_f32x2_to_bf16x2,
     unpack_bf16x2,
 )
-
-# Bytes [0..255]: rendezvous counters & single-writer arrival words.
-# Bytes [256..4095]: dedicated persistent epoch/per-CTA flags for _A2A4x4Bulk.
-_FLAG_BYTES = 4096
-_A2A_EPOCH_OFF = 256
-_A2A_ARRIVED_OFF = 260
-_A2A_HOP1_FLAGS_OFF = 512
-_A2A_HOP2_FLAGS_OFF = 2048
+from ._island_slab_layout import (
+    A2A_ARRIVED_OFF as _A2A_ARRIVED_OFF,
+    A2A_EPOCH_OFF as _A2A_EPOCH_OFF,
+    A2A_HOP1_FLAGS_OFF as _A2A_HOP1_FLAGS_OFF,
+    A2A_HOP2_FLAGS_OFF as _A2A_HOP2_FLAGS_OFF,
+    COPY_FLAG_BYTES as _FLAG_BYTES,
+    copy_scratch_bytes,
+    island_slab_layout_from_final,
+)
 
 
 class _Rendezvous:
@@ -705,13 +705,6 @@ class _A2A4x4Bulk:
             )
 
 
-def copy_scratch_bytes(quarter_words):
-    packet_words = quarter_words // 4
-    # 10 packet_words (stage + inbox) + 4 quarter_words (assembled)
-    # + 256 B alignment slack + 2 quarter_words (isolated 2-bank A2A4x4Bulk staging).
-    return _FLAG_BYTES + (10 * packet_words + 6 * quarter_words) * 4 + 256
-
-
 class PacketTransport:
     def __init__(self, device, ipc):
         self.ipc = ipc
@@ -873,14 +866,15 @@ def get_packet_programs(rank, threads, device_index):
             raise ValueError("island packet compute and copy streams must be distinct")
         stream = cuda_stream_from_int_or_current(main.cuda_stream)
         require_min_compute_sms(1, stream=stream, owner="PCIe island copy rendezvous")
-        quarter_bytes = quarter_capacity * 4
+        layout = island_slab_layout_from_final(final_offset, quarter_capacity)
+        quarter_bytes = layout.quarter_bytes
         # The SM protocol keeps both of its banks through the next SM invocation.
-        base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
+        base_offset = layout.copy_base
         bases = tuple(ptr + base_offset for ptr in slab_addresses)
-        packet_bytes = quarter_bytes // 4
-        stage = _FLAG_BYTES
-        inbox = stage + 6 * packet_bytes
-        assembled = inbox + 4 * packet_bytes
+        packet_bytes = layout.packet_bytes
+        stage = layout.stage_in_copy
+        inbox = layout.inbox_in_copy
+        assembled = layout.assembled_in_copy
         local_base = bases[rank]
 
         def ptr32(address):
@@ -890,7 +884,8 @@ def get_packet_programs(rank, threads, device_index):
         arrivals = tuple(ptr32(local_base + 4 + 4 * p) for p in peers)
         publications = tuple(ptr32(bases[p] + 4 + 4 * rank) for p in peers)
         counter = ptr32(local_base)
-        # Bytes [128..195] inside _FLAG_BYTES=256 hold disjoint 3-peer local rendezvous slots.
+        # Bytes [128..195] in the [0..255] rendezvous header inside _FLAG_BYTES=4096
+        # hold disjoint 3-peer local rendezvous slots.
         arrivals3 = tuple(ptr32(local_base + 132 + 4 * p) for p in local)
         publications3 = tuple(ptr32(bases[p] + 132 + 4 * rank) for p in local)
         counter3 = ptr32(local_base + 128)
@@ -1062,13 +1057,14 @@ def _setup_packet_context(
         raise ValueError("island packet compute and copy streams must be distinct")
     cu_stream = cuda_stream_from_int_or_current(main.cuda_stream)
     require_min_compute_sms(1, stream=cu_stream, owner="PCIe island copy rendezvous")
-    quarter_bytes = quarter_capacity * 4
-    base_offset = (final_offset + 8 * quarter_bytes + 255) // 256 * 256
+    layout = island_slab_layout_from_final(final_offset, quarter_capacity)
+    quarter_bytes = layout.quarter_bytes
+    base_offset = layout.copy_base
     bases = tuple(ptr + base_offset for ptr in slab_addresses)
-    packet_bytes = quarter_bytes // 4
-    stage = _FLAG_BYTES
-    inbox = stage + 6 * packet_bytes
-    assembled = inbox + 4 * packet_bytes
+    packet_bytes = layout.packet_bytes
+    stage = layout.stage_in_copy
+    inbox = layout.inbox_in_copy
+    assembled = layout.assembled_in_copy
     local_base = bases[rank]
 
     def ptr32(address):
@@ -1083,7 +1079,8 @@ def _setup_packet_context(
     arrivals3 = tuple(ptr32(local_base + 132 + 4 * p) for p in local)
     publications3 = tuple(ptr32(bases[p] + 132 + 4 * rank) for p in local)
     counter3 = ptr32(local_base + 128)
-    # Bytes [208..223] inside _FLAG_BYTES=256 hold disjoint 3-peer cross-island rendezvous slots.
+    # Bytes [208..223] in the [0..255] rendezvous header inside _FLAG_BYTES=4096
+    # hold disjoint 3-peer cross-island rendezvous slots.
     arrivals3_cross = tuple(ptr32(local_base + 212 + 4 * i) for i in range(3))
     publications3_cross = tuple(
         ptr32(bases[p] + 212 + 4 * i) for i, p in enumerate(cross)
@@ -1121,22 +1118,6 @@ def _setup_packet_context(
     )
 
 
-def _ws_region_from_layout(final_offset: int, quarter_capacity: int) -> tuple[int, int]:
-    from ._island_ro_cute import ro_region_bytes
-    from ._island_ws_cute import ws_slot_bytes_for_capacity
-
-    def _align256(v: int) -> int:
-        return ((int(v) + 255) // 256) * 256
-
-    vector_bytes = int(quarter_capacity) * 16
-    ro_off = _align256(
-        _align256(int(final_offset) + 2 * vector_bytes)
-        + copy_scratch_bytes(int(quarter_capacity))
-    )
-    ws_off = _align256(ro_off + ro_region_bytes(int(quarter_capacity)))
-    return ws_off, ws_slot_bytes_for_capacity(int(quarter_capacity))
-
-
 @program_cache
 def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local"):
     if transport == "ws_ro":
@@ -1171,9 +1152,8 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
         ):
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = (int(elements) * 2) // 16
-            ws_off, ws_slot_bytes = _ws_region_from_layout(
-                final_offset, quarter_capacity
-            )
+            layout = island_slab_layout_from_final(final_offset, quarter_capacity)
+            ws_off, ws_slot_bytes = layout.ws_offset, layout.ws_slot_bytes
             if (
                 int(elements) > 0
                 and int(elements) % 128 == 0
@@ -1532,9 +1512,8 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
         ):
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = int(elements) * 2
-            ws_off, ws_slot_bytes = _ws_region_from_layout(
-                final_offset, quarter_capacity
-            )
+            layout = island_slab_layout_from_final(final_offset, quarter_capacity)
+            ws_off, ws_slot_bytes = layout.ws_offset, layout.ws_slot_bytes
             if (
                 int(elements) > 0
                 and sbytes % 16 == 0
@@ -1851,8 +1830,11 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
 
 
 @program_cache
-def get_row_to_col_all_to_all_programs(rank, threads, device_index):
+def get_row_to_col_all_to_all_programs(
+    rank, threads, device_index, *, a2a_bulk: bool = True
+):
     del device_index
+    a2a_bulk_enabled = bool(a2a_bulk)
     ptr = _fake_ptr(Uint32, 4)
     rendezvous = _compile(
         "comm.pcie.island_ce.parallel_rendezvous_v4",
@@ -1889,20 +1871,22 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         Int32(0),
         Int32(1),
     )
-    ptr8_16 = _fake_ptr(Uint8, 16)
-    a2a_bulk = _compile(
-        "comm.pcie.hybrid.a2a_4x4_bulk_v3",
-        (rank, 256),
-        _A2A4x4Bulk(rank, 256),
-        *(ptr8_16 for _ in range(16)),
-        ptr8_16,
-        ptr8_16,
-        Int64(0),
-        Int64(256),
-        Int64(1),
-        Int64(1),
-        Int32(1),
-    )
+    a2a_bulk_kernel = None
+    if a2a_bulk_enabled:
+        ptr8_16 = _fake_ptr(Uint8, 16)
+        a2a_bulk_kernel = _compile(
+            "comm.pcie.hybrid.a2a_4x4_bulk_v3",
+            (rank, 256),
+            _A2A4x4Bulk(rank, 256),
+            *(ptr8_16 for _ in range(16)),
+            ptr8_16,
+            ptr8_16,
+            Int64(0),
+            Int64(256),
+            Int64(1),
+            Int64(1),
+            Int32(1),
+        )
     island, lane = divmod(rank, 4)
     distances = tuple(
         tuple(1 + (owner + step) % 3 for step in range(3)) for owner in range(4)
@@ -1967,17 +1951,18 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         c_words = c_elems // 2
         total_bytes = st * 16 * c_words * 4
         if (
-            c_words % 4 == 0
+            a2a_bulk_kernel is not None
+            and c_words % 4 == 0
             and (input_address | output_address) % 16 == 0
             and total_bytes <= (quarter_bytes // 2)
-            and os.environ.get("B12X_PCIE_ISLAND_A2A_BULK", "1") != "0"
         ):
-            a2a_off = ((assembled + 4 * quarter_bytes + 255) // 256) * 256
+            layout = island_slab_layout_from_final(final_offset, quarter_capacity)
+            a2a_off = layout.a2a_off_in_copy
             a2a_blocks = min(int(active_blocks), 32)
             require_min_compute_sms(
                 a2a_blocks, stream=cu_stream, owner="PCIe island A2A4x4Bulk"
             )
-            a2a_bulk(
+            a2a_bulk_kernel(
                 *(_ptr(Uint8, addr, 16) for addr in bases),
                 _ptr(Uint8, input_address, 16),
                 _ptr(Uint8, output_address, 16),
@@ -2047,11 +2032,9 @@ def get_row_to_col_all_to_all_programs(rank, threads, device_index):
         advance_owner(ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream)
         barrier()
 
-    return attach_programs(
-        PacketPrograms(run),
-        advance_owner,
-        pack_local,
-        a2a_bulk,
-        rendezvous,
-        rendezvous3,
+    deps = (
+        (advance_owner, pack_local, a2a_bulk_kernel, rendezvous, rendezvous3)
+        if a2a_bulk_kernel is not None
+        else (advance_owner, pack_local, rendezvous, rendezvous3)
     )
+    return attach_programs(PacketPrograms(run), *deps)

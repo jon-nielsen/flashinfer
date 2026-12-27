@@ -2777,3 +2777,107 @@ def test_cuda_torch_compile_fullgraph_dynamic_alloc_and_out() -> None:
             assert ret_inf is y_out_inf
             assert 1 <= (y_out_inf._version - v0_inf) <= 2
             assert torch.allclose(y_out_inf, ref, atol=1e-3, rtol=1e-3)
+
+
+def _make_mixed_exp_bf16(n: int = 32, k: int = 128) -> torch.Tensor:
+    """Build a BF16 matrix with +0.0, -0.0, subnormals, normals, inf, and NaN."""
+    u16 = torch.empty((n, k), dtype=torch.uint16)
+    # Fill majority with exponents 127 and 128 so duplicate LUT slots would underflow
+    # exact_nnz if counts were subtracted once per duplicate slot.
+    u16[:, :] = (127 << 7) | 13
+    u16[n // 2 :, :] = (128 << 7) | 29
+    u16[0, :8] = 0x0000  # +0.0
+    u16[0, 8:16] = 0x8000  # -0.0 (exp 0, non-+0.0)
+    u16[0, 16:24] = 0x0005  # positive subnormal (exp 0)
+    u16[0, 24:32] = 0x8007  # negative subnormal (exp 0)
+    u16[1, :4] = (140 << 7) | 3  # outlier exponent
+    u16[1, 4:8] = (141 << 7) | 9  # outlier exponent
+    u16[2, 0] = 0x7F80  # +inf
+    u16[2, 1] = 0xFF80  # -inf
+    u16[2, 2] = 0x7FC1  # qNaN payload
+    return u16.view(torch.bfloat16).contiguous()
+
+
+def test_pack_bf12_csr_weight_explicit_exp_lut_unique_and_duplicate_cpu() -> None:
+    """Verify pack_bf12_csr_weight(exp_lut=...) handles unique and padded/duplicate LUTs."""
+    weight = _make_mixed_exp_bf16(32, 128)
+
+    luts = (
+        # Unique 15-exponent LUT (shared across TP shards).
+        tuple(range(120, 135)) + (0,),
+        # Duplicate single hot exponent repeated across all 15 slots (would produce negative exact_nnz without dedup).
+        (127,) * 15 + (0,),
+        # Padded/duplicate LUT mixing repeated normal exponents and 0-padding.
+        (127, 127, 128, 128) + (0,) * 12,
+        # All-zero padded LUT (matches -0.0 and subnormals at exp 0; normals become outliers).
+        (0,) * 16,
+    )
+    for exp_lut in luts:
+        packed = pack_bf12_csr_weight(weight, exp_lut=exp_lut)
+        assert packed.exp_lut == exp_lut
+        assert int(packed.csr_row_ptr[-1].item()) == int(packed.csr_col_val.numel())
+        unpacked = unpack_bf12_csr_weight(packed)
+        assert torch.equal(unpacked.view(torch.uint16), weight.view(torch.uint16))
+
+    # Tensor exp_lut input produces identical packing to tuple input.
+    dup_lut = (127, 127, 128, 128) + (0,) * 12
+    packed_tuple = pack_bf12_csr_weight(weight, exp_lut=dup_lut)
+    packed_tensor = pack_bf12_csr_weight(
+        weight, exp_lut=torch.tensor(dup_lut, dtype=torch.int32)
+    )
+    assert torch.equal(packed_tuple.packed_dense, packed_tensor.packed_dense)
+    assert torch.equal(packed_tuple.csr_row_ptr, packed_tensor.csr_row_ptr)
+    assert torch.equal(packed_tuple.csr_col_val, packed_tensor.csr_col_val)
+
+    # Invalid exp_lut still rejected by _normalize_exp_lut.
+    with pytest.raises(ValueError, match="must be 0"):
+        pack_bf12_csr_weight(weight, exp_lut=tuple(range(120, 136)))
+    with pytest.raises(ValueError, match="length 16"):
+        pack_bf12_csr_weight(weight, exp_lut=(127, 0))
+
+
+def test_cuda_pack_bf12_csr_weight_explicit_exp_lut_unique_and_duplicate_parity() -> None:
+    """Verify CPU/CUDA bit-exact packing and SM120 GEMV parity for unique & duplicate exp_lut."""
+    device = require_b12x()
+    n, k = 32, 256
+    gen = torch.Generator(device="cpu").manual_seed(1234)
+    w_cpu = (torch.randn((n, k), generator=gen, dtype=torch.float32) * 0.25).to(
+        torch.bfloat16
+    )
+    # Inject +0.0, -0.0, subnormals, and outlier magnitudes into finite matrix.
+    u16 = w_cpu.view(torch.uint16)
+    u16[0, :8] = 0x0000
+    u16[0, 8:16] = 0x8000
+    u16[0, 16:24] = 0x0003
+    u16[1, :8] = (135 << 7) | 11
+    w_cpu = u16.view(torch.bfloat16).contiguous()
+    w_gpu = w_cpu.to(device)
+
+    x = (
+        torch.randn((4, k), device=device, dtype=torch.float32) * 0.5
+    ).to(torch.bfloat16)
+    ref = torch.mm(x.float(), w_gpu.float().T)
+
+    luts = (
+        tuple(range(115, 130)) + (0,),
+        (125,) * 15 + (0,),
+        (125, 125, 126, 126) + (0,) * 12,
+        (0,) * 16,
+    )
+    for exp_lut in luts:
+        packed_cpu = pack_bf12_csr_weight(w_cpu, exp_lut=exp_lut)
+        packed_gpu = pack_bf12_csr_weight(w_gpu, exp_lut=exp_lut)
+        assert packed_gpu.exp_lut == exp_lut
+        assert int(packed_gpu.csr_row_ptr[-1].item()) == int(
+            packed_gpu.csr_col_val.numel()
+        )
+        # CPU and CUDA packing must be bit-identical even with duplicate LUT entries.
+        assert torch.equal(packed_gpu.packed_dense.cpu(), packed_cpu.packed_dense)
+        assert torch.equal(packed_gpu.csr_row_ptr.cpu(), packed_cpu.csr_row_ptr)
+        assert torch.equal(packed_gpu.csr_col_val.cpu(), packed_cpu.csr_col_val)
+
+        unpacked_gpu = unpack_bf12_csr_weight(packed_gpu)
+        assert torch.equal(unpacked_gpu.view(torch.uint16), w_gpu.view(torch.uint16))
+
+        out = bf12_csr_gemv(x, packed_gpu, output_dtype=torch.float32)
+        assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)

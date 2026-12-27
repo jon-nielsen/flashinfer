@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+from b12x._lib.utils.device import get_visible_sm_count
 
 from ._island_ro_cute import (
     get_island_ro_mix7168_launcher,
@@ -46,18 +46,29 @@ def supports_island_fused_rows(
 
 
 def _use_island_ro_fused(
-    owner, device_index: int, *, max_rows: int, rows: int, stream=None
+    owner,
+    device_index: int,
+    *,
+    max_rows: int,
+    rows: int,
+    stream=None,
+    use_ro_fused: bool | None = None,
 ) -> int | None:
+    enabled = (
+        bool(getattr(owner, "ro_fused_enabled", True))
+        if use_ro_fused is None
+        else bool(use_ro_fused)
+    )
     if (
-        int(rows) > int(max_rows)
-        or os.environ.get("B12X_PCIE_ISLAND_RO_FUSED", "1") == "0"
+        not enabled
+        or int(rows) > int(max_rows)
         or int(getattr(owner, "ro_offset", 0)) <= 0
         or int(getattr(owner, "ro_slot_bytes", 0)) <= 0
     ):
         return None
-    from b12x._lib.utils.device import get_visible_sm_count
-
-    sm_budget = min(int(owner.blocks), int(get_visible_sm_count(device_index, stream=stream)))
+    sm_budget = min(
+        int(owner.blocks), int(get_visible_sm_count(device_index, stream=stream))
+    )
     return sm_budget if sm_budget >= 2 else None
 
 

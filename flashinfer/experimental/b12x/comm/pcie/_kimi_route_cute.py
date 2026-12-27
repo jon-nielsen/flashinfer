@@ -98,6 +98,16 @@ class GatherRouterTopK(_DCPA2ABase):
         self._write_logits = bool(write_logits)
         self._island = rank // 4
         self._lane = rank % 4
+        self._xs_peers = (self._rank ^ 4, self._rank ^ 8, self._rank ^ 12)
+        self._sw_peers = (self._rank ^ 1, self._rank ^ 2, self._rank ^ 3)
+        if (
+            not 0 <= self._rank < _MAX_RANKS
+            or self._rank in self._xs_peers
+            or self._rank in self._sw_peers
+        ):
+            raise ValueError(
+                f"invalid rank {self._rank} violates diagonal LL2+2 signal slot reservation"
+            )
 
     @cute.jit
     def _pair_barrier(self, signals, peer: cutlass.Constexpr[int], bidx, tid) -> None:
@@ -297,8 +307,20 @@ class GatherRouterTopK(_DCPA2ABase):
         warp_keys = storage.warp_keys.get_tensor(cute.make_layout((128,), stride=(1,)))
         tag_buf = storage.tag_buf.get_tensor(cute.make_layout((4,), stride=(1,)))
 
+        # Diagonal self-exclusion invariant: signals[self._rank][:_MAX_BLOCKS*_MAX_RANKS]
+        # stores per-(block, peer) pairwise barrier counters indexed by
+        # `block * _MAX_RANKS + peer` with `peer != self._rank` for every peer barrier
+        # in `_dcp_cute_common` and `_kimi_route_cute`. The diagonal slot
+        # `row * _MAX_RANKS + self._rank` is therefore strictly unused by peer barriers
+        # and reserved exclusively for this rank's local LL2+2 tag counter.
+        xs_peers = self._xs_peers
+        sw_peers = self._sw_peers
         if tid == Int32(0):
-            cnt_ptr = signals[self._rank] + Int64(row) * Int64(_MAX_RANKS) + Int64(self._rank)
+            cnt_ptr = (
+                signals[self._rank]
+                + Int64(row) * Int64(_MAX_RANKS)
+                + Int64(self._rank)
+            )
             raw_cnt = Uint32(cute.arch.load(cnt_ptr, Uint32)) + Uint32(1)
             if raw_cnt == Uint32(0x5A3C0000):
                 raw_cnt = Uint32(0x5A3C0001)
@@ -314,8 +336,6 @@ class GatherRouterTopK(_DCPA2ABase):
         #   warps 4..6   : LL2+2 publish own shard -> 3 intra-switch peers (r^1, r^2, r^3)
         #   warps 7..9   : poll 3 cross-island peers -> immediately unpack + forward to 3 sw_peers
         #   warps 0..6,10..14 : poll remaining 12 shards -> unpack to output + logits_smem
-        xs_peers = (self._rank ^ 4, self._rank ^ 8, self._rank ^ 12)
-        sw_peers = (self._rank ^ 1, self._rank ^ 2, self._rank ^ 3)
         rem_peers = tuple(
             p
             for p in range(16)
@@ -1078,7 +1098,11 @@ def compile_single_row_route(rank, device_slot_selection):
         second_packs,
         slot_delta_256b,
     ):
-        del batch, first_packs, second_packs
+        if int(batch) != 1:
+            raise ValueError(
+                f"compile_single_row_route requires batch == 1, got {int(batch)}"
+            )
+        del first_packs, second_packs
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             1,

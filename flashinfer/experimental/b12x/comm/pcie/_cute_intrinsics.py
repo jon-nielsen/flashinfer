@@ -309,8 +309,8 @@ def flush_and_store_release_sys_u32(
             .reg .b32 tmp, val;
             .reg .pred p;
             ld.relaxed.sys.global.u32 tmp, [$0];
-            setp.eq.u32 p, tmp, 0x7fffffff;
-            selp.u32 val, 0x7fffffff, $2, p;
+            setp.eq.u32 p, tmp, $2;
+            selp.u32 val, tmp, $2, p;
             st.release.sys.global.u32 [$1], val;
         }
         """,

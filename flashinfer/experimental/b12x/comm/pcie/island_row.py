@@ -14,11 +14,26 @@ import triton.language as tl
 
 from b12x._lib.utils.device import require_min_compute_sms
 from ._island_rs_cute import MAX_BLOCKS, _AG_ARRIVED, _RS_ARRIVED, _XS_ARRIVED
+from ._island_slab_layout import (
+    COPY_FLAG_BYTES as _COPY_FLAG_BYTES,
+    ISLAND_SLAB_ALIGNMENT as _ISLAND_SLAB_ALIGNMENT,
+)
 
 PHYSICAL_COUNTERS = tl.constexpr(MAX_BLOCKS)
 LOCAL_READY = tl.constexpr(_RS_ARRIVED)
 CROSS_READY = tl.constexpr(_XS_ARRIVED)
 FINAL_READY = tl.constexpr(_AG_ARRIVED)
+COPY_FLAG_BYTES = tl.constexpr(_COPY_FLAG_BYTES)
+ISLAND_SLAB_ALIGN = tl.constexpr(_ISLAND_SLAB_ALIGNMENT)
+
+
+@triton.jit
+def _copy_cross_offset(final, capacity, parity):
+    copy_base = (
+        (final + capacity.to(tl.int64) * 32 + ISLAND_SLAB_ALIGN - 1)
+        // ISLAND_SLAB_ALIGN
+    ) * ISLAND_SLAB_ALIGN
+    return copy_base + COPY_FLAG_BYTES + parity.to(tl.int64) * capacity.to(tl.int64) * 12
 
 
 @triton.jit
@@ -843,7 +858,7 @@ def reduce_rows(
             add_ptr = Addend.to(tl.uint64)
         if PROTOCOL >= 1:
             # Wave 11 Switch-4 protocols (all bitwise-exact FP32->BF16 4-lane + 4-island):
-            # PROTOCOL 4: Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.nc) + direct SUM4 (<= 72 KiB)
+            # PROTOCOL 4: Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.cv) + direct SUM4 (<= 72 KiB)
             # PROTOCOL 1: Grid 4-barrier P1 (2-step strict 1-to-1) + single-fence fast sync + direct SUM4 (<= 230 KiB)
             # PROTOCOL 2: Grid 4-barrier Cross-island Scatter-PULL + Gather-PULL
             # PROTOCOL 3: Grid 6-barrier P3 (4-step scattered 1-to-1) + single-fence fast sync + SUM4 + COPY4 + COPY3 (> 230 KiB)
@@ -932,7 +947,7 @@ def reduce_rows(
             tl.debug_barrier()
             col_me = (4 * row + LANE) * qbytes
             if PROTOCOL == 4:
-                # Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.nc) + direct SUM4 (own, lp1, lp2, lp3)
+                # Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.cv) + direct SUM4 (own, lp1, lp2, lp3)
                 _signal_peers_nosleep(X0, X1, X2, X3, own, row, gen * 2, ISLAND, CROSS_READY)
                 tl.debug_barrier()
                 _sum_four_rot_nc(
@@ -956,8 +971,7 @@ def reduce_rows(
                 x2_id: tl.constexpr = ISLAND ^ 2
                 xp1 = _ptr(X0, X1, X2, X3, x1_id)
                 xp2 = _ptr(X0, X1, X2, X3, x2_id)
-                copy_base = ((final + capacity.to(tl.int64) * 32 + 255) // 256) * 256
-                xo = copy_base + 256 + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+                xo = _copy_cross_offset(final, capacity, parity)
                 s_me_in_x1: tl.constexpr = ISLAND if ISLAND < x1_id else ISLAND - 1
                 s_x1_in_me: tl.constexpr = x1_id if x1_id < ISLAND else x1_id - 1
                 s_me_in_x2: tl.constexpr = ISLAND if ISLAND < x2_id else ISLAND - 1
@@ -1270,8 +1284,7 @@ def reduce_rows(
             x2_id: tl.constexpr = ISLAND ^ 2
             xp1 = _ptr(X0, X1, X2, X3, x1_id)
             xp2 = _ptr(X0, X1, X2, X3, x2_id)
-            copy_base = ((final + capacity.to(tl.int64) * 32 + 255) // 256) * 256
-            xo = copy_base + 256 + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+            xo = _copy_cross_offset(final, capacity, parity)
             s_me_in_x1: tl.constexpr = ISLAND if ISLAND < x1_id else ISLAND - 1
             s_x1_in_me: tl.constexpr = x1_id if x1_id < ISLAND else x1_id - 1
             s_me_in_x2: tl.constexpr = ISLAND if ISLAND < x2_id else ISLAND - 1
@@ -1474,8 +1487,7 @@ def reduce_rows(
                 _signal_peers(L0, L1, L2, L3, own, row, gen, LANE, FINAL_READY)
                 tl.debug_barrier()
             else:
-                copy_base = ((final + capacity.to(tl.int64) * 32 + 255) // 256) * 256
-                xo = copy_base + 256 + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+                xo = _copy_cross_offset(final, capacity, parity)
                 for step in tl.static_range(1, 4):
                     dst_island = (ISLAND + step) % 4
                     dst_slot = ISLAND if ISLAND < dst_island else ISLAND - 1

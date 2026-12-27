@@ -62,6 +62,11 @@ from ._island_rs_cute import (
     _triton_rsqrt_3584,
     _triton_rsqrt_7168,
 )
+from ._island_slab_layout import (
+    RO_HEADER_BYTES,
+    ro_region_bytes,
+    ro_slot_bytes_for_capacity,
+)
 from ._island_v4_mix import (
     _even_odd_sum_f32,
     _max_f32,
@@ -72,28 +77,6 @@ from ._island_v4_mix import (
     _triton_bfly_reduce2_warps,
     _triton_exp_f32,
 )
-
-# First 256 bytes of the dedicated RO slab region hold two u32 counters:
-#   +0: ro_epoch   (slot = ro_epoch & 1)
-#   +4: ro_arrived (grid-exit CTA arrival count)
-RO_HEADER_BYTES = 256
-
-
-def ro_slot_bytes_for_capacity(quarter_capacity_pairs: int) -> int:
-    """Return per-slot byte budget for the zero-initialized 2-slot Lamport RO region.
-
-    Dedicated strictly to IslandRO AllReduce / fused decode epilogues (`elems <= 64 * 7168`):
-    `12 * 224 KiB = 2,688 KiB`. Isolated from Warp-Spec RS/AG (`ws_offset`) so Lamport
-    zero-sentinels are never disturbed by non-zero RS/AG traffic on the same runtime.
-    """
-    del quarter_capacity_pairs
-    need = 12 * 64 * (7168 // 2)
-    return ((need + 255) // 256) * 256
-
-
-def ro_region_bytes(quarter_capacity_pairs: int) -> int:
-    return RO_HEADER_BYTES + 2 * ro_slot_bytes_for_capacity(quarter_capacity_pairs)
-
 
 @cute.jit
 def _publish_bf16_v4(
@@ -1223,6 +1206,10 @@ def get_island_ro_allreduce_launcher(
         elems_i = int(num_elems)
         if elems_i <= 0 or elems_i % 32 != 0:
             raise ValueError(f"PCIe island_ro_allreduce requires num_elems % 32 == 0, got {elems_i}")
+        if (int(inp_addr) | int(out_addr)) % 16 != 0:
+            raise ValueError(
+                "PCIe island_ro_allreduce requires 16-byte aligned input and output pointers"
+            )
         qbytes = (elems_i * 2) // 4
         if 12 * qbytes > int(ro_slot_bytes):
             raise ValueError(

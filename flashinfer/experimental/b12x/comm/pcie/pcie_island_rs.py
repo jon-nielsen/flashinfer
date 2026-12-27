@@ -13,12 +13,18 @@ from torch.distributed import ProcessGroup
 from b12x._lib.utils.device import get_visible_sm_count
 from b12x.preparation.types import Plan, require_prepared
 
-from ._island_copy import copy_scratch_bytes
 from ._island_rs_cute import (
     GROUP_TIMING_FIELDS,
     HEADER_BYTES,
     MAX_BLOCKS,
     island_rs_peers,
+)
+from ._island_slab_layout import (
+    ISLAND_SIZE as _ISLAND_SIZE,
+    ISLAND_SLAB_ALIGNMENT as _ALIGNMENT,
+    align_up as _align_up,
+    island_env_flag,
+    island_slab_layout_for_max_elements,
 )
 from ._cuda_ipc import CudaRTLibrary
 from .pcie_oneshot import (
@@ -31,8 +37,6 @@ from .pcie_oneshot import (
 
 SUPPORTED_WORLD_SIZES = (16,)
 SUPPORTED_BLOCKS = (1, 2, 4, 8, 16, 32, 64)
-_ISLAND_SIZE = 4
-_ALIGNMENT = 256
 
 
 def _validate_output_overlap(inp, out):
@@ -58,10 +62,6 @@ def _validate_disjoint_output(inp, out):
         and out.data_ptr() < inp.data_ptr() + inp.nbytes
     ):
         raise ValueError("island collective requires disjoint input and output storage")
-
-
-def _align_up(value: int, alignment: int = _ALIGNMENT) -> int:
-    return (int(value) + alignment - 1) // alignment * alignment
 
 
 def _threads_from_env() -> int:
@@ -158,32 +158,30 @@ class PCIeIslandRSAllReduce:
         self.threads = _threads_from_env()
         self.threads_override = "B12X_PCIE_ISLAND_RS_THREADS" in os.environ
         self.wait_nanosleep_cycles = _wait_nanosleep_cycles_from_env()
+        self.ro_allreduce_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_RO_ALLREDUCE", default=True
+        )
+        self.ro_fused_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_RO_FUSED", default=True
+        )
+        self.a2a_bulk_enabled = island_env_flag(
+            "B12X_PCIE_ISLAND_A2A_BULK", default=True
+        )
 
-        max_pairs = self.max_elements // 2
         # Quarter stride in BF16x2 words. Every transient region has two slots
         # selected by the device generation so a rank cannot overwrite data a
         # slower peer is still consuming from the preceding invocation.
-        self.quarter_capacity = _align_up(
-            (max_pairs + _ISLAND_SIZE - 1) // _ISLAND_SIZE, 8
-        )
-        quarter_bytes = self.quarter_capacity * 4
-        vector_bytes = quarter_bytes * _ISLAND_SIZE
-        from ._island_ro_cute import ro_region_bytes, ro_slot_bytes_for_capacity
-        from ._island_ws_cute import ws_region_bytes, ws_slot_bytes_for_capacity
-
-        self.stage_offset = _align_up(HEADER_BYTES)
-        self.part_offset = _align_up(self.stage_offset + 2 * vector_bytes)
-        self.final_offset = _align_up(self.part_offset + 2 * quarter_bytes)
-        self.ro_offset = _align_up(
-            _align_up(self.final_offset + 2 * vector_bytes)
-            + copy_scratch_bytes(self.quarter_capacity)
-        )
-        self.ro_slot_bytes = ro_slot_bytes_for_capacity(self.quarter_capacity)
-        self.ws_offset = _align_up(
-            self.ro_offset + ro_region_bytes(self.quarter_capacity)
-        )
-        self.ws_slot_bytes = ws_slot_bytes_for_capacity(self.quarter_capacity)
-        self.slab_bytes = self.ws_offset + ws_region_bytes(self.quarter_capacity)
+        layout = island_slab_layout_for_max_elements(self.max_elements)
+        self.quarter_capacity = layout.quarter_capacity
+        self.stage_offset = layout.stage_offset
+        self.part_offset = layout.part_offset
+        self.final_offset = layout.final_offset
+        self.copy_base = layout.copy_base
+        self.ro_offset = layout.ro_offset
+        self.ro_slot_bytes = layout.ro_slot_bytes
+        self.ws_offset = layout.ws_offset
+        self.ws_slot_bytes = layout.ws_slot_bytes
+        self.slab_bytes = layout.slab_bytes
 
         self._ipc = CudaRTLibrary() if ipc is None else ipc
         self._ipc.cudaSetDevice(self.device.index or 0)
@@ -499,25 +497,32 @@ class PCIeIslandRSAllReduce:
 
     def _run_prepared(self, launcher, inp, out, blocks, stream, *, active_blocks=None):
         """Invoke an already-prepared native launcher after caller validation."""
-        if getattr(launcher, "_is_island_ro_allreduce", False):
-            with torch.cuda.device(self.device):
-                launcher(
-                    self._slab_ptrs,
-                    inp.data_ptr(),
-                    out.data_ptr(),
-                    self.ro_offset,
-                    self.ro_slot_bytes,
-                    inp.numel(),
-                    stream=stream,
-                    active_blocks=blocks if active_blocks is None else active_blocks,
-                )
-            return out
         records = self._group_timing_records
+        inp_ptr = int(inp.data_ptr())
+        out_ptr = int(out.data_ptr())
+        if getattr(launcher, "_is_island_ro_allreduce", False) is True:
+            # IslandRO issues 16-byte v4.u32 loads/stores and does not write
+            # group timing diagnostics; fall back to the prepared IslandRS
+            # launcher when pointers are only 4B-aligned or timing is attached.
+            if records is None and (inp_ptr | out_ptr) % 16 == 0:
+                with torch.cuda.device(self.device):
+                    launcher(
+                        self._slab_ptrs,
+                        inp_ptr,
+                        out_ptr,
+                        self.ro_offset,
+                        self.ro_slot_bytes,
+                        inp.numel(),
+                        stream=stream,
+                        active_blocks=blocks if active_blocks is None else active_blocks,
+                    )
+                return out
+            launcher = launcher._island_rs_fallback
         with torch.cuda.device(self.device):
             launcher(
                 self._slab_ptrs,
-                inp.data_ptr(),
-                out.data_ptr(),
+                inp_ptr,
+                out_ptr,
                 self.stage_offset,
                 self.part_offset,
                 self.final_offset,

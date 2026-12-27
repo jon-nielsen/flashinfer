@@ -36,6 +36,17 @@ from b12x._lib.utils.device import (
 from b12x._lib.utils.pointers import make_ptr
 from ._cute_intrinsics import _globaltimer, nanosleep_u32 as _nanosleep
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
+from ._island_slab_layout import (
+    ACTIVE_EPOCH_OFFSET as _ACTIVE_EPOCH_OFFSET,
+    AG_ARRIVED as _AG_ARRIVED,
+    HEADER_BYTES,
+    ISLAND_SIZE as _ISLAND_SIZE,
+    MAX_BLOCKS,
+    MAX_ISLANDS as _MAX_ISLANDS,
+    MAX_WORLD_SIZE as _MAX_WORLD_SIZE,
+    RS_ARRIVED as _RS_ARRIVED,
+    XS_ARRIVED as _XS_ARRIVED,
+)
 
 
 GROUP_TIMING_FIELDS = (
@@ -575,17 +586,6 @@ def _pack_payload_words(totals, width: cutlass.Constexpr[int]):
     return result
 
 
-_ISLAND_SIZE = 4
-_MAX_ISLANDS = 4
-_MAX_WORLD_SIZE = _ISLAND_SIZE * _MAX_ISLANDS
-
-# Generation counters precede three regions with one cache line per CTA and peer.
-MAX_BLOCKS = 64
-_ACTIVE_EPOCH_OFFSET = MAX_BLOCKS * 4
-_RS_ARRIVED = ((_ACTIVE_EPOCH_OFFSET + MAX_BLOCKS * 4 + 255) // 256) * 256
-_XS_ARRIVED = _RS_ARRIVED + MAX_BLOCKS * _ISLAND_SIZE * 128
-_AG_ARRIVED = _XS_ARRIVED + MAX_BLOCKS * _ISLAND_SIZE * 128
-HEADER_BYTES = _AG_ARRIVED + MAX_BLOCKS * _ISLAND_SIZE * 128
 # Slice progress occupies spare words in the legacy flag cache lines. Its
 # counter advances only for streaming calls, independently of invocation tags.
 _STREAM_COUNTER = 4
@@ -1466,7 +1466,7 @@ class _IslandRSLaunch:
         cute.arch.barrier()
         _fence_acquire_sys()
 
-        # Phase 3: Cross-island PULL (XOR-rotated ld.global.nc.v4, canonical island sum 0..3)
+        # Phase 3: Cross-island PULL (XOR-rotated ld.global.cv.v4, canonical island sum 0..3)
         # + local output write + XOR-rotated intra-switch push.
         mine_out = out_addr + Int64(self._lane) * qbytes
         idx = start

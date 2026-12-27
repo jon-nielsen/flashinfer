@@ -122,8 +122,10 @@ def _validate_query(query: PcieQuery, device) -> None:
             scattered = query.call.get("cross_island_rsag", False)
             dma = query.call.get("cross_island_dma", False)
             cross_push = query.call.get("cross_island_push", False)
+            ro_allreduce = query.call.get("island_ro_allreduce", True)
             if any(
-                type(value) is not bool for value in (push, scattered, dma, cross_push)
+                type(value) is not bool
+                for value in (push, scattered, dma, cross_push, ro_allreduce)
             ):
                 raise TypeError("island protocol choices must be booleans")
             if dma and not (push and scattered):
@@ -134,6 +136,9 @@ def _validate_query(query: PcieQuery, device) -> None:
                 raise ValueError(
                     "cross-island push requires local push without cross-island DMA"
                 )
+        if query.surface == "PCIeIslandRSAllReduce.row_to_col_all_to_all":
+            if type(query.call.get("a2a_bulk", True)) is not bool:
+                raise TypeError("island a2a_bulk choice must be a boolean")
         blocks, active = query.call["blocks"], query.call["active_blocks"]
         if (
             type(blocks) is not int
@@ -355,6 +360,6 @@ def _validate_query(query: PcieQuery, device) -> None:
         )
 
 
-TUNING = replace(TUNING, query_schema_version=48, validate_query=_validate_query)
+TUNING = replace(TUNING, query_schema_version=49, validate_query=_validate_query)
 
 __all__ = ["PcieQuery", "PcieConfig", "SURFACES", "TUNING"]

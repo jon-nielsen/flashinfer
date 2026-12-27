@@ -18,6 +18,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import torch
 from cutlass import Int32, Int64, Uint32
 
 from b12x._lib.compile_plan import attach_programs
@@ -41,7 +42,6 @@ from ._cute_intrinsics import (
 )
 from ._dcp_cute_common import _fence_acq_rel_sys, _fence_acquire_sys
 from ._island_ro_cute import (
-    RO_HEADER_BYTES,
     _ro_enter_slot,
     _ro_exit_slot,
     _sum4_bf16_v4_exact,
@@ -51,24 +51,14 @@ from ._island_rs_cute import (
     _load_acquire_sys_u32,
     _store_release_sys_u32,
 )
+from ._island_slab_layout import (
+    RO_HEADER_BYTES,
+    WS_FLAG_RESERVE_BYTES,
+    ws_region_bytes,
+    ws_slot_bytes_for_capacity,
+)
 
-WS_FLAG_RESERVE_BYTES = 128 * 1024
 WS_MAX_BLOCKS = 64
-
-
-def ws_slot_bytes_for_capacity(quarter_capacity_pairs: int) -> int:
-    """Per-slot byte budget for the isolated 2-slot Warp-Spec RS/AG region.
-
-    Needs 19 * max_sbytes (16 stage + 3 cross partials for RS; 16 shards for AG)
-    plus 128 KiB per-CTA chunk flags.
-    """
-    max_sbytes = int(quarter_capacity_pairs)
-    need = 19 * max_sbytes + WS_FLAG_RESERVE_BYTES
-    return ((need + 255) // 256) * 256
-
-
-def ws_region_bytes(quarter_capacity_pairs: int) -> int:
-    return RO_HEADER_BYTES + 2 * ws_slot_bytes_for_capacity(quarter_capacity_pairs)
 
 
 def _ptr(ty, addr: int, align: int = 16):
@@ -678,37 +668,37 @@ class _IslandWarpSpecAG:
 
 @program_cache
 def get_ws_rs_kernel(rank: int, device_index: int):
-    del device_index
     fake = _ptr(Uint32, 16, 16)
-    return b12x_compile(
-        _IslandWarpSpecRS(rank, w_sw=2, w_cross=1, num_chunks=8),
-        *([fake] * 18),
-        Int64(0),
-        Int64(0),
-        Int64(1),
-        Int64(16),
-        Int32(32),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_ws.rs", 5, (rank, 2, 1, 8)
-        ),
-    )
+    with torch.cuda.device(int(device_index)):
+        return b12x_compile(
+            _IslandWarpSpecRS(rank, w_sw=2, w_cross=1, num_chunks=8),
+            *([fake] * 18),
+            Int64(0),
+            Int64(0),
+            Int64(1),
+            Int64(16),
+            Int32(32),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_ws.rs", 5, (rank, 2, 1, 8)
+            ),
+        )
 
 
 @program_cache
 def get_ws_ag_kernel(rank: int, device_index: int):
-    del device_index
     fake = _ptr(Uint32, 16, 16)
-    return b12x_compile(
-        _IslandWarpSpecAG(rank, warps_per_peer=2, num_chunks=4),
-        *([fake] * 18),
-        Int64(0),
-        Int64(0),
-        Int64(1),
-        Int64(16),
-        Int32(32),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.island_ws.ag", 6, (rank, 2, 4)
-        ),
-    )
+    with torch.cuda.device(int(device_index)):
+        return b12x_compile(
+            _IslandWarpSpecAG(rank, warps_per_peer=2, num_chunks=4),
+            *([fake] * 18),
+            Int64(0),
+            Int64(0),
+            Int64(1),
+            Int64(16),
+            Int32(32),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "comm.pcie.island_ws.ag", 6, (rank, 2, 4)
+            ),
+        )

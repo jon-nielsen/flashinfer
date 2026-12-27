@@ -1257,22 +1257,32 @@ def pack_bf12_csr_weight(
         if exp_lut is not None:
             normalized_lut = _normalize_exp_lut(exp_lut)
             lut = torch.tensor(normalized_lut, dtype=torch.uint8, device=device)
-            top15 = lut[:15]
+            unique_exps = torch.tensor(
+                sorted(set(normalized_lut[:15])), dtype=torch.int64, device=device
+            )
+            inv_host = [BF12_OUTLIER_CODE] * 256
+            for code, exp_val in enumerate(normalized_lut[:15]):
+                inv_host[exp_val] = code
+            inv = torch.tensor(inv_host, dtype=torch.uint8, device=device)
         else:
             _, top_idx = torch.sort(counts, descending=True, stable=True)
             top15 = torch.sort(top_idx[:15]).values.to(torch.uint8)
             lut = torch.zeros(BF12_LUT_SIZE, dtype=torch.uint8, device=device)
             lut[:15] = top15
             lut[BF12_OUTLIER_CODE] = 0
+            unique_exps = torch.unique(top15).to(torch.int64)
+            inv = torch.full(
+                (256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device
+            )
+            inv[top15.to(torch.int64)] = torch.arange(
+                15, dtype=torch.uint8, device=device
+            )
 
-        exact_nnz = int((counts.sum() - counts[top15.to(torch.int64)].sum()).item())
+        exact_nnz = int((counts.sum() - counts[unique_exps].sum()).item())
         if exact_nnz > _MAX_INT32:
             raise ValueError(
                 f"outlier count {exact_nnz} exceeds int32 CSR row_ptr capacity"
             )
-
-        inv = torch.full((256,), BF12_OUTLIER_CODE, dtype=torch.uint8, device=device)
-        inv[top15.to(torch.int64)] = torch.arange(15, dtype=torch.uint8, device=device)
 
         # Pass 2: stream dense packing directly into pre-allocated packed_dense
         # and pre-allocated csr_col_val without retaining per-chunk CSR copies.
