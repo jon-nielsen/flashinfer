@@ -28,7 +28,6 @@ Supports:
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from functools import lru_cache
 
 import cuda.bindings.driver as cuda
@@ -56,7 +55,7 @@ from b12x._lib.intrinsics.memory import (
     shared_ptr_to_u32,
     st_shared_u8,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 
 _TREE_THREADS = 512
 _TREE_WARPS = _TREE_THREADS // 32
@@ -1606,12 +1605,7 @@ def bitmask_union_merge(
             "union_len",
         ),
     )
-    dev_ctx = (
-        torch.cuda.device(selected_indices.device)
-        if selected_indices.is_cuda and torch.cuda.is_available()
-        else nullcontext()
-    )
-    with dev_ctx:
+    with cuda_device_context(selected_indices.device):
         b12x_launch(
             kernel,
             compile_spec=spec,

@@ -27,8 +27,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -58,6 +56,7 @@ from b12x._lib.intrinsics.sync import (
 )
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     get_active_sm_count,
@@ -1764,12 +1763,7 @@ def compile_tile_allreduce(
         stream_int = (
             eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
         )
-        dev_ctx = (
-            torch.cuda.device(target_dev)
-            if torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(target_dev):
             run_compiled(
                 compiled,
                 (

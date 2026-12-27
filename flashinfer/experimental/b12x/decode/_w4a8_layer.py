@@ -29,7 +29,6 @@ GB202 (SM 12.0) Dual-Occupancy Hardware Contracts:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -108,6 +107,7 @@ from b12x._lib.quant.csf_inline import (
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     get_active_sm_count,
@@ -550,16 +550,7 @@ def query_persistent_blocks_per_sm(
     """Query actual ``cuOccupancyMaxActiveBlocksPerMultiprocessor`` for a compiled kernel."""
     if not torch.cuda.is_initialized():
         return None
-    dev_ctx = (
-        torch.cuda.device(device)
-        if (
-            device is not None
-            and torch.cuda.is_available()
-            and not (isinstance(device, torch.device) and device.type != "cuda")
-        )
-        else nullcontext()
-    )
-    with dev_ctx:
+    with cuda_device_context(device):
         if isinstance(compiled_program, DeferredCuTeKernel):
             resolved = getattr(compiled_program, "_resolved", None)
             if resolved is None:
@@ -18707,12 +18698,7 @@ def compile_w4a8_decode_layer(
         stream_int = (
             eff_stream.cuda_stream if hasattr(eff_stream, "cuda_stream") else eff_stream
         )
-        dev_ctx = (
-            torch.cuda.device(target_dev)
-            if torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(target_dev):
             run_compiled(
                 compiled,
                 (

@@ -29,7 +29,6 @@ enabled by default on SM120:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 import functools
 
@@ -75,7 +74,11 @@ from b12x._lib.intrinsics.packed import (
     nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -7569,12 +7572,7 @@ def launch_h24_prefill(
             mxfp8_pack=mxfp8_pack,
             mxfp8_wo_pack=mxfp8_wo_pack,
         )
-        dev_ctx = (
-            torch.cuda.device(q.device)
-            if q.is_cuda and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(q.device):
             return run_compiled(prepared.program, runtime_args)
 
     traits = make_unified_traits(
@@ -7948,12 +7946,7 @@ def launch_h24_prefill(
     else:
         entry = kernel.call_single_rope if fuse_rope else kernel
 
-    dev_ctx = (
-        torch.cuda.device(q.device)
-        if q.is_cuda and torch.cuda.is_available()
-        else nullcontext()
-    )
-    with dev_ctx:
+    with cuda_device_context(q.device):
         compiled = launch(
             entry, compile_spec=spec, compile_args=args, runtime_args=args
         )

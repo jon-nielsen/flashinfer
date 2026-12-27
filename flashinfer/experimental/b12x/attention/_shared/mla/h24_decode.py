@@ -80,8 +80,11 @@ from b12x._lib.intrinsics.packed import (
     mxfp8_pair_to_bf16x2_sm120,
     nvfp4_pair_to_bf16x2_sm120,
 )
-from contextlib import nullcontext
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.attention._shared.cute.ops import LOG2_E
 from b12x.attention._shared.mla import decode_math as dm
@@ -6918,12 +6921,7 @@ def launch_h24_decode(
         fused_merge=fused_merge,
     )
     if _prepared is not None:
-        dev_ctx = (
-            torch.cuda.device(q_all.device)
-            if q_all.is_cuda and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(q_all.device):
             return run_compiled(prepared_program, args)
 
     traits = make_unified_traits(
@@ -7198,12 +7196,7 @@ def launch_h24_decode(
         entry = kernel.call_pertok_rope_split if fuse_rope else kernel.call_pertok_split
     else:
         entry = kernel.call_pertok_rope if fuse_rope else kernel.call_pertok
-    dev_ctx = (
-        torch.cuda.device(q_all.device)
-        if q_all.is_cuda and torch.cuda.is_available()
-        else nullcontext()
-    )
-    with dev_ctx:
+    with cuda_device_context(q_all.device):
         compiled = launch(
             entry, compile_spec=spec, compile_args=args, runtime_args=args
         )

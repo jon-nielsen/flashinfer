@@ -41,7 +41,6 @@ Key SM120 architecture features:
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Tuple
@@ -94,7 +93,11 @@ from b12x._lib.intrinsics.packed import (
     byte_perm,
     pack_f32x2_to_bfloat2,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x.attention._shared.cute.ops import LOG2_E
 
 from .decode_math import (
@@ -2733,12 +2736,7 @@ def bitmask_union_verify_mla(
             "swa_flat",
         ),
     )
-    dev_ctx = (
-        torch.cuda.device(device)
-        if device.type == "cuda" and torch.cuda.is_available()
-        else nullcontext()
-    )
-    with dev_ctx:
+    with cuda_device_context(device):
         b12x_launch(
             kernel,
             compile_spec=spec,

@@ -34,7 +34,6 @@ for bit-exact E4M3/FP16 boundary parity across TP4, TP3, TP2, and TP1.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 import cuda.bindings.driver as cuda
@@ -65,6 +64,7 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec
 from b12x._lib.scratch_layout import SCRATCH_ALIGN_BYTES, align_up
 from b12x._lib.utils.device import (
+    cuda_device_context,
     cuda_stream_from_int_or_current,
     current_cuda_stream,
     get_active_sm_count,
@@ -5037,12 +5037,7 @@ def compile_trellismx_decode_pre_ffn(
             int(p8_packed_a.data_ptr()),
             int(p8_scale_flat.data_ptr()),
         )
-        dev_ctx = (
-            torch.cuda.device(target_dev)
-            if torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(target_dev):
             run_compiled(
                 compiled,
                 (
@@ -5513,12 +5508,7 @@ def compile_trellismx_decode_post_ffn(
             _p(stream_mean, fb),
             _p(head_hidden, fb),
         )
-        dev_ctx = (
-            torch.cuda.device(target_dev)
-            if torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(target_dev):
             run_compiled(
                 compiled,
                 (

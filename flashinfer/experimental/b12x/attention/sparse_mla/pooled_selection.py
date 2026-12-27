@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
@@ -12,6 +11,7 @@ import triton.language as tl
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
@@ -183,12 +183,7 @@ def expand_pooled_topk_to_physical_slots(
         )
     elif rows:
         block_cols = 128
-        dev_ctx = (
-            torch.cuda.device(pool_indices.device)
-            if pool_indices.is_cuda and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(pool_indices.device):
             _expand_pooled_topk_to_physical_slots_kernel[
                 (rows, triton.cdiv(output_width, block_cols))
             ](
@@ -287,12 +282,7 @@ class _PooledSelectionState:
         ):
             raise ValueError("pooled selection exceeds prepared capacity")
         if rows:
-            dev_ctx = (
-                torch.cuda.device(pool_indices.device)
-                if pool_indices.is_cuda and torch.cuda.is_available()
-                else nullcontext()
-            )
-            with dev_ctx:
+            with cuda_device_context(pool_indices.device):
                 self.program[(rows, triton.cdiv(q.max_width, 128), 1)](
                     pool_indices,
                     positions,
@@ -387,12 +377,7 @@ def plan_pooled_selection(
     payload.pop("autotune_effort", None)
 
     def _materialize(_selection, detected) -> _PooledSelectionState:
-        dev_ctx = (
-            torch.cuda.device(detected.ordinal)
-            if torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(detected.ordinal):
             program = compile_pooled_selection(payload, detected.ordinal)
             load_programs(program)
             return _PooledSelectionState(query, program)

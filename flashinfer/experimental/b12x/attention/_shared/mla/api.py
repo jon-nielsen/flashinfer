@@ -17,6 +17,7 @@ except ImportError:  # Keep the pure-PyTorch fallback usable outside vLLM images
     tl = None
 
 from b12x._lib.compile_plan import launch_triton
+from b12x._lib.utils.device import cuda_device_context
 
 from .merge import clear_sparse_mla_merge_kernel_cache
 from .reference import sparse_mla_reference
@@ -1004,12 +1005,13 @@ def _final_lse_from_split_workspace(
             scale == "natural",
         )
         grid = (q_rows, num_heads)
-        if _prepared is not None:
-            _prepared[(q_rows, num_heads, 1)](*args)
-        else:
-            launched = launch_triton(_split_decode_final_lse_kernel, grid, *args)
-            if resolved_programs is not None:
-                resolved_programs.append(launched)
+        with cuda_device_context(chunk_lse.device):
+            if _prepared is not None:
+                _prepared[(q_rows, num_heads, 1)](*args)
+            else:
+                launched = launch_triton(_split_decode_final_lse_kernel, grid, *args)
+                if resolved_programs is not None:
+                    resolved_programs.append(launched)
         return final_lse
     chunk_lse.mul_(_LN2)
     torch.logsumexp(chunk_lse, dim=-1, out=final_lse)

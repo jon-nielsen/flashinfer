@@ -102,11 +102,26 @@ def test_current_cuda_stream_forwards_target_device(
     assert int(s_cpu) == 0x2000
     assert state["stream_devs"] == [1, 0]
 
+    for non_cuda_dev in ("cpu", "meta"):
+        s_non_cuda = device_utils.current_cuda_stream(non_cuda_dev)
+        assert int(s_non_cuda) == 0x2000
+    s_cuda_str = device_utils.current_cuda_stream("cuda:1")
+    assert int(s_cuda_str) == 0x2001
+
     s_from_none = device_utils.cuda_stream_from_int_or_current(
         None, torch.device("cuda", 1)
     )
     assert int(s_from_none) == 0x2001
-    assert state["stream_devs"] == [1, 0, 1]
+    assert state["stream_devs"] == [1, 0, 0, 0, 1, 1]
+
+    # cuda_device_context handles torch.device, int, str, None, and non-CUDA strings.
+    for non_cuda_dev in (None, "cpu", "meta", torch.device("cpu"), -1, False):
+        with device_utils.cuda_device_context(non_cuda_dev):
+            assert state["current"] == 0
+    for cuda_dev in (1, "cuda:1", torch.device("cuda", 1)):
+        with device_utils.cuda_device_context(cuda_dev):
+            assert state["current"] == 1
+        assert state["current"] == 0
 
 
 def test_shared_mla_stream_sm_and_capture_queries_use_operand_device(
@@ -241,6 +256,13 @@ def test_shared_mla_stream_sm_and_capture_queries_use_operand_device(
     remap_mod.clear_caches()
     assert remap_seen == [("compile", 1, 0x2001), ("run", 1, 0x2001)]
 
+    # Opaque/stub bindings without logical_indices still work for cache-eviction tests.
+    with monkeypatch.context() as mp:
+        mp.setattr(remap_mod, "_signature", lambda _b: (2, 16, False))
+        mp.setattr(remap_mod, "_launch", lambda _b: ("entry", (0x2000,), "spec"))
+        remap_mod._compile(binding=object())
+        remap_mod.clear_caches()
+
     # 6. merge flat launch enters output.device and binds output.device stream.
     merge_seen: list[tuple[int, int]] = []
     monkeypatch.setattr(mla_merge, "_to_kernel_tensor", lambda t, *_a, **_kw: t)
@@ -309,9 +331,130 @@ def test_shared_mla_stream_sm_and_capture_queries_use_operand_device(
             run=lambda *_a: ops_devs.append(state["current"])
         ),
     )
-    with sparse_ops._cuda_device_ctx(dev1):
-        assert state["current"] == 1
+    sparse_ops.cache_write._init_fn(kv_c, kv_cache_528, slots, 0)
+    sparse_ops.glm_nsa_cache_write._init_fn(kv_c, k_pe, kv_cache_656, slots, 0)
+    assert ops_devs == [1, 1]
     assert state["current"] == 0
+
+    # 8b. compressed_sparse_mla/cache_writer scopes materialize and write to cache.device.
+    from b12x.attention.compressed_sparse_mla import cache_writer as csm_writer
+
+    csm_events: list[tuple[str, int, int | None]] = []
+    monkeypatch.setattr(
+        csm_writer,
+        "compile_cache_writer",
+        lambda _payload, _ord: (
+            csm_events.append(("compile", state["current"], None)),
+            SimpleNamespace(__b12x_programs__=()),
+        )[1],
+    )
+    monkeypatch.setattr(
+        csm_writer,
+        "load_programs",
+        lambda _prog: csm_events.append(("load", state["current"], None)),
+    )
+    monkeypatch.setattr(
+        mla_kv_cache,
+        "_validate_compressed_cache_writer",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        mla_kv_cache,
+        "_validate_cache_snapshot",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        mla_kv_cache,
+        "run_compiled",
+        lambda _prog, args: csm_events.append(("run", state["current"], int(args[-1]))),
+    )
+    csm_plan = csm_writer.plan(
+        csm_writer.CacheWriterQuery(
+            max_rows=4, page_size=64, cache_kind="swa", cache_format="deepseek_v4"
+        ),
+        device=dev1,
+    )
+    csm_state = csm_plan._materialize(None, SimpleNamespace(ordinal=1))
+    csm_state.write(
+        kv_c,
+        kv_cache_flat,
+        slots,
+        page_size=64,
+        cache_kind="swa",
+        cache_format="deepseek_v4",
+    )
+    csm_snap_state = csm_writer._CacheWriterState(
+        csm_writer.CacheWriterQuery(
+            max_rows=4,
+            page_size=192,
+            cache_kind="swa",
+            cache_format="deepseek_v41",
+            snapshot_tokens=128,
+            max_requests=2,
+        ),
+        object(),
+    )
+    csm_snap_state.write(
+        kv_c,
+        kv_cache_flat,
+        slots,
+        page_size=192,
+        cache_kind="swa",
+        cache_format="deepseek_v41",
+        history=history,
+        history_rows=history_rows,
+    )
+    assert csm_events == [
+        ("compile", 1, None),
+        ("load", 1, None),
+        ("run", 1, 0x2001),
+        ("run", 1, 0x2001),
+    ]
+    assert state["current"] == 0
+
+    # 8c. mla.api._final_lse_from_split_workspace scopes Triton launches to chunk_lse.device.
+    triton_devs: list[tuple[str, int]] = []
+    if mla_api.triton is not None:
+        monkeypatch.setattr(
+            mla_api,
+            "launch_triton",
+            lambda _k, _grid, *_a: (
+                triton_devs.append(("eager", state["current"])),
+                object(),
+            )[1],
+        )
+
+        class _FakePrepared:
+            def __getitem__(self, _grid):
+                return lambda *_a: triton_devs.append(("prepared", state["current"]))
+
+        fake_prepared = _FakePrepared()
+        ws_lse = SimpleNamespace(
+            final_lse=_fake_tensor((2, 16), torch.float32, ordinal=1),
+            tmp_lse=_fake_tensor((2, 16, 2), torch.float32, ordinal=1),
+        )
+        ws_lse.final_lse.as_strided = lambda _shape, _stride: ws_lse.final_lse
+        ws_lse.tmp_lse.as_strided = lambda _shape, _stride: ws_lse.tmp_lse
+        monkeypatch.setattr(
+            mla_api, "_validate_tensor_storage_bounds", lambda *_a, **_kw: None
+        )
+        mla_api._final_lse_from_split_workspace(
+            workspace=ws_lse,
+            q_rows=2,
+            num_heads=16,
+            launch_num_chunks=2,
+            scale="natural",
+        )
+        mla_api._final_lse_from_split_workspace(
+            workspace=ws_lse,
+            q_rows=2,
+            num_heads=16,
+            launch_num_chunks=2,
+            scale="natural",
+            _prepared=fake_prepared,
+        )
+        assert triton_devs == [("eager", 1), ("prepared", 1)]
+        assert state["current"] == 0
 
     # 9. Verify h24_decode, h24_prefill, kernel, and prefill_mg runtime builders use operand device stream.
     monkeypatch.setattr(mla_kernel, "_to_cute", lambda t, *_a, **_kw: t)

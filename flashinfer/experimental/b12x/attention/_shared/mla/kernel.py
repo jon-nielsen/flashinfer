@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import math
 import os
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 
 import cuda.bindings.driver as cuda
@@ -56,7 +55,11 @@ from b12x._lib.intrinsics.sync import (
     fence_acq_rel_gpu,
     st_relaxed_gpu_u32,
 )
-from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
+from b12x._lib.utils.device import (
+    cuda_device_context,
+    current_cuda_stream,
+    get_active_sm_count,
+)
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import (
@@ -3539,12 +3542,7 @@ def _sparse_mla_decode_grid_flat_launch(
     # the pointer/scalar tuple above; do not rebuild traits, layouts, kernels, or
     # compile keys on serving replay.
     if _prepared is not None:
-        dev_ctx = (
-            torch.cuda.device(q_all.device)
-            if q_all.is_cuda and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(q_all.device):
             return run_compiled(_prepared, args)
 
     cw = int(cand_window)
@@ -3825,14 +3823,7 @@ def _sparse_mla_decode_grid_flat_launch(
         entry = kernel.call_extra_pertok if has_extra else kernel.call_pertok
     else:
         entry = kernel.call_extra if has_extra else kernel
-    dev_ctx = (
-        torch.cuda.device(q_all.device)
-        if q_all.is_cuda and torch.cuda.is_available()
-        else nullcontext()
-    )
-    with dev_ctx:
-        if _prepared is not None:
-            return run_compiled(_prepared, args)
+    with cuda_device_context(q_all.device):
         return b12x_launch(
             entry,
             compile_spec=compile_spec,

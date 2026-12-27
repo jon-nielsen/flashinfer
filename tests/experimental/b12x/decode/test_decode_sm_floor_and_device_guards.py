@@ -118,7 +118,7 @@ def _fake_cuda_tensor(shape: tuple[int, ...], dtype: torch.dtype, ordinal: int =
         stride=base.stride,
         storage_offset=lambda: 0,
         untyped_storage=lambda: SimpleNamespace(
-            nbytes=lambda: max(1 << 28, base.numel() * base.element_size()),
+            nbytes=lambda: base.numel() * base.element_size(),
             data_ptr=lambda: 0x100000,
         ),
         view=base.view,
@@ -167,6 +167,24 @@ def test_query_persistent_blocks_per_sm_scopes_target_cuda_device(
     )
     assert bpsm == 2
     assert load_devs == [1]
+    assert occupancy_devs == [1]
+    assert state["current"] == 0
+
+    # Non-CUDA string devices fall back cleanly without switching CUDA device.
+    for non_cuda_dev in ("cpu", "meta", torch.device("cpu")):
+        occupancy_devs.clear()
+        bpsm_non_cuda = w4a8_mod.query_persistent_blocks_per_sm(
+            fake_resolved, threads=128, dynamic_smem_bytes=0, device=non_cuda_dev
+        )
+        assert bpsm_non_cuda == 2
+        assert occupancy_devs == [0]
+        assert state["current"] == 0
+
+    occupancy_devs.clear()
+    bpsm_str_cuda = w4a8_mod.query_persistent_blocks_per_sm(
+        fake_resolved, threads=128, dynamic_smem_bytes=0, device="cuda:1"
+    )
+    assert bpsm_str_cuda == 2
     assert occupancy_devs == [1]
     assert state["current"] == 0
 
@@ -318,7 +336,6 @@ def _run_all_four_decode_launcher_checks(
     state: dict[str, object],
     launches: list[tuple[str, int, tuple[object, ...]]],
 ) -> None:
-
     # 1. W4A8DecodeFfnKernel / W4A8DecodeLayerKernel
     w4_runner = w4a8_mod.compile_w4a8_decode_layer.__wrapped__(
         1,

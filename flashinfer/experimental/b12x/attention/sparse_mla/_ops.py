@@ -1,18 +1,9 @@
 """Compiler-visible mutations for prepared sparse attention and latent writes."""
 
-from contextlib import nullcontext
-
 import torch
 
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation.types import plan_from_handle
-
-
-def _cuda_device_ctx(device: torch.device):
-    return (
-        torch.cuda.device(device)
-        if device.type == "cuda" and torch.cuda.is_available()
-        else nullcontext()
-    )
 
 
 @torch.library.custom_op("b12x::sparse_mla_bound", mutates_args=("scratch",))
@@ -28,7 +19,7 @@ def attention(
 ) -> None:
     from ._preparation import state
 
-    with _cuda_device_ctx(q.device):
+    with cuda_device_context(q.device):
         prepared = state(plan_from_handle(plan_handle), device=q.device)
         runtime = prepared.bind(
             scratch=scratch,
@@ -71,7 +62,7 @@ def attention_dual(
 ) -> None:
     from ._preparation import state
 
-    with _cuda_device_ctx(q.device):
+    with cuda_device_context(q.device):
         prepared = state(plan_from_handle(plan_handle), device=q.device)
         runtime = prepared.bind(
             scratch=scratch,
@@ -118,7 +109,7 @@ def cache_write(
 ) -> None:
     from ._preparation import writer_state
 
-    with _cuda_device_ctx(kv_cache.device):
+    with cuda_device_context(kv_cache.device):
         writer_state(plan_from_handle(plan_handle), device=kv_cache.device).run(
             latent, kv_cache, slots
         )
@@ -139,7 +130,7 @@ def glm_nsa_cache_write(
 ) -> None:
     from ._preparation import glm_nsa_writer_state
 
-    with _cuda_device_ctx(kv_cache.device):
+    with cuda_device_context(kv_cache.device):
         glm_nsa_writer_state(plan_from_handle(plan_handle), device=kv_cache.device).run(
             latent, k_pe, kv_cache, slots
         )
@@ -169,7 +160,7 @@ def pooled_selection(
     from b12x.preparation.types import require_prepared
     from .pooled_selection import _PooledSelectionState
 
-    with _cuda_device_ctx(pools.device):
+    with cuda_device_context(pools.device):
         state = require_prepared(
             plan_from_handle(plan_handle), "attention.sparse_mla", pools.device
         )

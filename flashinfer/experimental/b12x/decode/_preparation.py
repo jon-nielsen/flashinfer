@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.utils.device import cuda_device_context
 from b12x.preparation import CompileJob, load_programs
 from b12x.preparation.types import MemoryRequirements, Plan
 
@@ -323,10 +323,7 @@ def plan_decode_layer(
     def _materialize(selection, device) -> PreparedDecodeState:
         ordinal = int(device.ordinal)
         cfg = selection.config
-        dev_ctx = (
-            torch.cuda.device(ordinal) if torch.cuda.is_available() else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(ordinal):
             if query.backend == "trellismx_p8":
                 pre = compile_trellismx_decode_pre_ffn(
                     ordinal,

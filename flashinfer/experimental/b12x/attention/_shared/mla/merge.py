@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -33,7 +32,7 @@ from b12x._lib.compiler import (
     run_compiled,
     tensor_compile_fact,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 
 from .decode_math import _exp2_approx_ftz_f32, _u32_to_f32
@@ -1751,11 +1750,6 @@ def _sparse_mla_split_decode_merge_flat_launch(
 ) -> object:
     if int(output.shape[0]) == 0:
         return None
-    dev_ctx = (
-        torch.cuda.device(output.device)
-        if output.is_cuda and torch.cuda.is_available()
-        else nullcontext()
-    )
     if _prepared is not None:
         if not has_attn_sink:
             merge_args = (
@@ -1778,7 +1772,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype)),
                 current_cuda_stream(output.device),
             )
-        with dev_ctx:
+        with cuda_device_context(output.device):
             return run_compiled(_prepared, merge_args)
     static_num_chunks_or_none = (
         int(static_num_chunks) if int(static_num_chunks) > 0 else None
@@ -1862,7 +1856,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
                 "c1_fast_max_ctas",
             ),
         )
-        with dev_ctx:
+        with cuda_device_context(output.device):
             return b12x_launch(
                 merge_kernel,
                 compile_spec=merge_spec,
@@ -1938,7 +1932,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
             "c1_fast_max_ctas",
         ),
     )
-    with dev_ctx:
+    with cuda_device_context(output.device):
         return b12x_launch(
             merge_kernel,
             compile_spec=merge_spec,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import RLock
 
@@ -16,7 +15,7 @@ from cutlass.cute.runtime import from_dlpack
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
 from b12x._lib.compiler import key_field, run_compiled
 from b12x._lib.program_cache import register_program_cache
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.device import cuda_device_context, current_cuda_stream
 
 _LOCK = RLock()
 _CACHE: dict[tuple[int, int, bool], object] = {}
@@ -340,13 +339,9 @@ def _compile(*, binding: Binding) -> object:
     with _LOCK:
         compiled = _CACHE.get(signature)
     if compiled is None:
-        target_dev = binding.logical_indices.device
-        dev_ctx = (
-            torch.cuda.device(target_dev)
-            if target_dev.type == "cuda" and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        logical = getattr(binding, "logical_indices", None)
+        target_dev = getattr(logical, "device", None)
+        with cuda_device_context(target_dev):
             entry, args, spec = _launch(binding)
             compiled = compile_cute(entry, *args, compile_spec=spec)
         with _LOCK:
@@ -366,13 +361,7 @@ class _PreparedRemapLauncher:
     def run(self, binding: Binding):
         if _signature(binding) != self.signature:
             raise ValueError("sparse index remap binding differs from preparation")
-        target_dev = binding.logical_indices.device
-        dev_ctx = (
-            torch.cuda.device(target_dev)
-            if target_dev.type == "cuda" and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with dev_ctx:
+        with cuda_device_context(binding.logical_indices.device):
             _, args, _ = _launch(binding)
             run_compiled(self.compiled, args)
         return binding.physical_indices, binding.selected_counts
