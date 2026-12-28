@@ -100,131 +100,15 @@ class GatherRouterTopK(_DCPA2ABase):
         self._lane = rank % 4
         self._xs_peers = (self._rank ^ 4, self._rank ^ 8, self._rank ^ 12)
         self._sw_peers = (self._rank ^ 1, self._rank ^ 2, self._rank ^ 3)
+        peers = self._xs_peers + self._sw_peers
         if (
             not 0 <= self._rank < _MAX_RANKS
-            or self._rank in self._xs_peers
-            or self._rank in self._sw_peers
+            or len(set(peers)) != 6
+            or self._rank in peers
         ):
             raise ValueError(
                 f"invalid rank {self._rank} violates diagonal LL2+2 signal slot reservation"
             )
-
-    @cute.jit
-    def _pair_barrier(self, signals, peer: cutlass.Constexpr[int], bidx, tid) -> None:
-        """Strict 1-to-1 single-peer barrier with all-warp BAR1 drain and acquire."""
-        _fence_acq_rel_sys()
-        cute.arch.sync_threads()
-        if Int32(tid) == Int32(0):
-            self_signal = signals[self._rank]
-            self_ptr = self_signal + Int64(bidx) * Int64(_MAX_RANKS) + Int64(peer)
-            value = Uint32(cute.arch.load(self_ptr, Uint32)) + Uint32(1)
-            cute.arch.store(self_ptr, value)
-
-            slot = Int64(value % Uint32(2))
-            common_index = Int64(_MAX_BLOCKS * _MAX_RANKS) + (
-                (slot * Int64(_MAX_BLOCKS) + Int64(bidx))
-                * Int64(_MAX_RANKS * _FLAG_STRIDE)
-            )
-            peer_index = common_index + Int64(self._rank * _FLAG_STRIDE)
-            mine_index = common_index + Int64(peer * _FLAG_STRIDE)
-            _store_release_sys_u32(signals[peer] + peer_index, value)
-            mine_addr = Int64((self_signal + mine_index).toint())
-            observed = _load_acquire_sys_u32(mine_addr)
-            while observed != value:
-                observed = _load_acquire_sys_u32(mine_addr)
-        cute.arch.sync_threads()
-        _fence_acquire_sys()
-
-    @cute.jit
-    def _sw4_barrier(self, signals, bidx, tid) -> None:
-        """Intra-switch 4-GPU barrier with all-warp BAR1 drain and acquire."""
-        _fence_acq_rel_sys()
-        cute.arch.sync_threads()
-        p0, p1, p2 = self._rank ^ 1, self._rank ^ 2, self._rank ^ 3
-        if Int32(tid) == Int32(0):
-            self_sig = signals[self._rank]
-            base_cnt = self_sig + Int64(bidx) * Int64(_MAX_RANKS)
-
-            g0 = Uint32(cute.arch.load(base_cnt + Int64(p0), Uint32)) + Uint32(1)
-            cute.arch.store(base_cnt + Int64(p0), g0)
-            s0 = Int64(g0 % Uint32(2))
-            ci0 = Int64(_MAX_BLOCKS * _MAX_RANKS) + (
-                (s0 * Int64(_MAX_BLOCKS) + Int64(bidx))
-                * Int64(_MAX_RANKS * _FLAG_STRIDE)
-            )
-            _store_release_sys_u32(
-                signals[p0] + ci0 + Int64(self._rank * _FLAG_STRIDE), g0
-            )
-
-            g1 = Uint32(cute.arch.load(base_cnt + Int64(p1), Uint32)) + Uint32(1)
-            cute.arch.store(base_cnt + Int64(p1), g1)
-            s1 = Int64(g1 % Uint32(2))
-            ci1 = Int64(_MAX_BLOCKS * _MAX_RANKS) + (
-                (s1 * Int64(_MAX_BLOCKS) + Int64(bidx))
-                * Int64(_MAX_RANKS * _FLAG_STRIDE)
-            )
-            _store_release_sys_u32(
-                signals[p1] + ci1 + Int64(self._rank * _FLAG_STRIDE), g1
-            )
-
-            g2 = Uint32(cute.arch.load(base_cnt + Int64(p2), Uint32)) + Uint32(1)
-            cute.arch.store(base_cnt + Int64(p2), g2)
-            s2 = Int64(g2 % Uint32(2))
-            ci2 = Int64(_MAX_BLOCKS * _MAX_RANKS) + (
-                (s2 * Int64(_MAX_BLOCKS) + Int64(bidx))
-                * Int64(_MAX_RANKS * _FLAG_STRIDE)
-            )
-            _store_release_sys_u32(
-                signals[p2] + ci2 + Int64(self._rank * _FLAG_STRIDE), g2
-            )
-
-            a0 = Int64((self_sig + ci0 + Int64(p0 * _FLAG_STRIDE)).toint())
-            o0 = _load_acquire_sys_u32(a0)
-            while o0 != g0:
-                o0 = _load_acquire_sys_u32(a0)
-            a1 = Int64((self_sig + ci1 + Int64(p1 * _FLAG_STRIDE)).toint())
-            o1 = _load_acquire_sys_u32(a1)
-            while o1 != g1:
-                o1 = _load_acquire_sys_u32(a1)
-            a2 = Int64((self_sig + ci2 + Int64(p2 * _FLAG_STRIDE)).toint())
-            o2 = _load_acquire_sys_u32(a2)
-            while o2 != g2:
-                o2 = _load_acquire_sys_u32(a2)
-        cute.arch.sync_threads()
-        _fence_acquire_sys()
-
-    @cute.jit
-    def _group3_barrier(self, signals, peers, bidx, tid) -> None:
-        """3-peer barrier (cross-switch or intra-switch) with all-warp BAR1 drain and acquire."""
-        _fence_acq_rel_sys()
-        cute.arch.sync_threads()
-        if Int32(tid) == Int32(0):
-            self_sig = signals[self._rank]
-            base_cnt = self_sig + Int64(bidx) * Int64(_MAX_RANKS)
-            g = [Uint32(0), Uint32(0), Uint32(0)]
-            ci = [Int64(0), Int64(0), Int64(0)]
-            for idx in cutlass.range_constexpr(3):
-                p = peers[idx]
-                gv = Uint32(cute.arch.load(base_cnt + Int64(p), Uint32)) + Uint32(1)
-                cute.arch.store(base_cnt + Int64(p), gv)
-                sl = Int64(gv % Uint32(2))
-                c = Int64(_MAX_BLOCKS * _MAX_RANKS) + (
-                    (sl * Int64(_MAX_BLOCKS) + Int64(bidx))
-                    * Int64(_MAX_RANKS * _FLAG_STRIDE)
-                )
-                _store_release_sys_u32(
-                    signals[p] + c + Int64(self._rank * _FLAG_STRIDE), gv
-                )
-                g[idx] = gv
-                ci[idx] = c
-            for idx in cutlass.range_constexpr(3):
-                p = peers[idx]
-                addr = Int64((self_sig + ci[idx] + Int64(p * _FLAG_STRIDE)).toint())
-                obs = _load_acquire_sys_u32(addr)
-                while obs != g[idx]:
-                    obs = _load_acquire_sys_u32(addr)
-        cute.arch.sync_threads()
-        _fence_acquire_sys()
 
     @cute.jit
     def __call__(
@@ -1102,7 +986,11 @@ def compile_single_row_route(rank, device_slot_selection):
             raise ValueError(
                 f"compile_single_row_route requires batch == 1, got {int(batch)}"
             )
-        del first_packs, second_packs
+        if int(first_packs) != 28 or int(second_packs) != 14:
+            raise ValueError(
+                "compile_single_row_route requires first_packs == 28 and "
+                f"second_packs == 14, got ({int(first_packs)}, {int(second_packs)})"
+            )
         launch_stream = current_cuda_stream()
         require_min_compute_sms(
             1,

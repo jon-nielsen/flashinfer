@@ -55,7 +55,7 @@ def _use_island_ro_fused(
     use_ro_fused: bool | None = None,
 ) -> int | None:
     enabled = (
-        bool(getattr(owner, "ro_fused_enabled", True))
+        bool(getattr(owner, "ro_fused_enabled", False))
         if use_ro_fused is None
         else bool(use_ro_fused)
     )
@@ -66,9 +66,29 @@ def _use_island_ro_fused(
         or int(getattr(owner, "ro_slot_bytes", 0)) <= 0
     ):
         return None
-    sm_budget = min(
-        int(owner.blocks), int(get_visible_sm_count(device_index, stream=stream))
-    )
+    if stream is None and hasattr(owner, "default_sm_budget"):
+        sm_budget = min(int(owner.blocks), int(owner.default_sm_budget))
+    else:
+        stream_key = (
+            0 if stream is None else int(getattr(stream, "cuda_stream", stream))
+        )
+        cache = getattr(owner, "_ro_sm_budget_cache", None)
+        cache_key = (int(device_index), stream_key)
+        if cache is not None and cache_key in cache:
+            sm_budget = min(int(owner.blocks), int(cache[cache_key]))
+        else:
+            sm_budget = min(
+                int(owner.blocks),
+                int(get_visible_sm_count(device_index, stream=stream)),
+            )
+            if cache is None:
+                cache = {}
+                try:
+                    owner._ro_sm_budget_cache = cache
+                except (AttributeError, TypeError):
+                    cache = None
+            if cache is not None:
+                cache[cache_key] = sm_budget
     return sm_budget if sm_budget >= 2 else None
 
 
@@ -165,8 +185,12 @@ def run_island_mix7168(
             f"(got blocks={blocks_i})"
         )
     device_index = owner.device.index or 0
-    ro_sm_budget = _use_island_ro_fused(
-        owner, device_index, max_rows=24, rows=rows_i, stream=stream
+    ro_sm_budget = (
+        _use_island_ro_fused(
+            owner, device_index, max_rows=24, rows=rows_i, stream=stream
+        )
+        if int(mode) in (1, 2)
+        else None
     )
     if ro_sm_budget is not None:
         launcher = get_island_ro_mix7168_launcher(

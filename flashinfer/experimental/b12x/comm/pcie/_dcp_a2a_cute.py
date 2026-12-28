@@ -50,9 +50,21 @@ from ._cute_intrinsics import (
     unpack_bf16x2,
     unpack_f16x2,
 )
+from ._island_slab_layout import island_env_flag
 
 
 _GATHER_PULL_MIN_BYTES = 4096
+
+
+def _gather_twohop_enabled(world_size: int) -> bool:
+    """Return True when opt-in 2-hop 4-GPU-island AllGatherHeads is enabled.
+
+    Requires a 4-GPU-per-switch island topology (`world_size in (8, 16)`) and
+    explicit opt-in via `B12X_PCIE_A2A_TWOHOP_GATHER=1` (default False).
+    """
+    if int(world_size) not in (8, 16):
+        return False
+    return island_env_flag("B12X_PCIE_A2A_TWOHOP_GATHER", default=False)
 
 
 def _gather_pull_enabled(world_size: int) -> bool:
@@ -1603,6 +1615,7 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
     # Set by _get_compiled_all_gather_heads; subclasses keep the push plane.
     _gather_pull = False
     _pull_min_packs = 0
+    _gather_twohop = False
 
     def __init__(
         self,
@@ -1948,9 +1961,9 @@ class _AllGatherHeadsLaunch(_DCPA2ABase):
                     warp_stride,
                     tidx,
                 )
-        elif cutlass.const_expr(self._world_size in (8, 16)):
-            # Switch-aware 2-hop AllGather cuts cross-root PCIe traffic 4x on
-            # 2x4 (TP8/DCP8) and 4x4 (TP16) switch fabrics for payloads >= 64 KiB/rank.
+        elif cutlass.const_expr(self._gather_twohop and self._world_size in (8, 16)):
+            # Opt-in switch-aware 2-hop AllGather for 2x4 (TP8/DCP8) and 4x4 (TP16)
+            # switch fabrics on payloads >= 64 KiB/rank.
             if batch * local_packs >= Int32(4096):
                 self._gather_push_twohop(
                     local_input,
@@ -3432,6 +3445,7 @@ def _gather_launcher_key(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
+    gather_twohop: bool | None = None,
 ) -> tuple[object, ...]:
     """Return the cache key for an all-gather-heads launcher."""
     resolved_pull = (
@@ -3442,6 +3456,11 @@ def _gather_launcher_key(
         if pull_min_bytes is None
         else max(0, int(pull_min_bytes))
     )
+    resolved_twohop = (
+        _gather_twohop_enabled(world_size)
+        if gather_twohop is None
+        else bool(gather_twohop)
+    )
     return (
         int(world_size),
         int(rank),
@@ -3451,6 +3470,7 @@ def _gather_launcher_key(
         bool(resolved_pull),
         int(resolved_min if resolved_pull else 0),
         bool(rank_major_out),
+        bool(resolved_twohop),
     )
 
 
@@ -3463,6 +3483,7 @@ def is_all_gather_heads_prepared(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
+    gather_twohop: bool | None = None,
 ) -> bool:
     return (
         _gather_launcher_key(
@@ -3474,6 +3495,7 @@ def is_all_gather_heads_prepared(
             rank_major_out=rank_major_out,
             gather_pull=gather_pull,
             pull_min_bytes=pull_min_bytes,
+            gather_twohop=gather_twohop,
         )
         in _PREPARED_GATHER_LAUNCHERS
     )
@@ -3488,7 +3510,8 @@ def _gather_pull_context_key(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
-) -> tuple[bool, int]:
+    gather_twohop: bool | None = None,
+) -> tuple[bool, int, bool]:
     resolved_pull = (
         _gather_pull_enabled(world_size) if gather_pull is None else bool(gather_pull)
     )
@@ -3497,7 +3520,16 @@ def _gather_pull_context_key(
         if pull_min_bytes is None
         else max(0, int(pull_min_bytes))
     )
-    return (bool(resolved_pull), int(resolved_min if resolved_pull else 0))
+    resolved_twohop = (
+        _gather_twohop_enabled(world_size)
+        if gather_twohop is None
+        else bool(gather_twohop)
+    )
+    return (
+        bool(resolved_pull),
+        int(resolved_min if resolved_pull else 0),
+        bool(resolved_twohop),
+    )
 
 
 @program_cache(context_key=_gather_pull_context_key)
@@ -3510,6 +3542,7 @@ def _get_compiled_all_gather_heads(
     rank_major_out: bool = False,
     gather_pull: bool | None = None,
     pull_min_bytes: int | None = None,
+    gather_twohop: bool | None = None,
 ) -> Callable:
     """Compile and retain one all-gather-heads launcher specialization."""
     has_gate = bool(has_gate)
@@ -3531,17 +3564,31 @@ def _get_compiled_all_gather_heads(
         else max(0, int(pull_min_bytes))
     )
     resolved_min_bytes = resolved_min if resolved_pull else 0
+    resolved_twohop = (
+        _gather_twohop_enabled(world_size)
+        if gather_twohop is None
+        else bool(gather_twohop)
+    )
+    if resolved_twohop and int(world_size) not in (8, 16):
+        raise ValueError(
+            "2-hop all_gather_heads requires world_size in (8, 16) with 4-GPU switch islands, "
+            f"got {world_size}"
+        )
+    if resolved_twohop and resolved_pull:
+        raise ValueError("2-hop all_gather_heads cannot be combined with gather_pull=True")
     launch._gather_pull = resolved_pull
     launch._pull_min_packs = (resolved_min_bytes + 15) // 16
-    key = (
-        int(world_size),
-        int(rank),
-        int(threads),
-        bool(device_slot_selection),
-        has_gate,
-        bool(resolved_pull),
-        int(resolved_min_bytes),
-        rank_major_out,
+    launch._gather_twohop = resolved_twohop
+    key = _gather_launcher_key(
+        world_size,
+        rank,
+        threads,
+        device_slot_selection,
+        has_gate=has_gate,
+        rank_major_out=rank_major_out,
+        gather_pull=resolved_pull,
+        pull_min_bytes=resolved_min_bytes,
+        gather_twohop=resolved_twohop,
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=launch, cache_key=key)
     p_u32 = _u32_ptr(16, align=4)
@@ -3561,7 +3608,7 @@ def _get_compiled_all_gather_heads(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "comm.pcie.dcp_a2a.all_gather_heads",
-            22,
+            23,
             key,
             labels=(
                 "world_size",
@@ -3572,6 +3619,7 @@ def _get_compiled_all_gather_heads(
                 "gather_pull",
                 "pull_min_bytes",
                 "rank_major_out",
+                "gather_twohop",
             ),
         ),
     )

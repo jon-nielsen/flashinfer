@@ -159,14 +159,16 @@ class PCIeIslandRSAllReduce:
         self.threads_override = "B12X_PCIE_ISLAND_RS_THREADS" in os.environ
         self.wait_nanosleep_cycles = _wait_nanosleep_cycles_from_env()
         self.ro_allreduce_enabled = island_env_flag(
-            "B12X_PCIE_ISLAND_RO_ALLREDUCE", default=True
+            "B12X_PCIE_ISLAND_RO_ALLREDUCE", default=False
         )
         self.ro_fused_enabled = island_env_flag(
-            "B12X_PCIE_ISLAND_RO_FUSED", default=True
+            "B12X_PCIE_ISLAND_RO_FUSED", default=False
         )
         self.a2a_bulk_enabled = island_env_flag(
-            "B12X_PCIE_ISLAND_A2A_BULK", default=True
+            "B12X_PCIE_ISLAND_A2A_BULK", default=False
         )
+        self.default_sm_budget = min(int(self.blocks), int(sms))
+        self._ro_sm_budget_cache: dict[tuple[int, int], int] = {}
 
         # Quarter stride in BF16x2 words. Every transient region has two slots
         # selected by the device generation so a rank cannot overwrite data a
@@ -177,6 +179,7 @@ class PCIeIslandRSAllReduce:
         self.part_offset = layout.part_offset
         self.final_offset = layout.final_offset
         self.copy_base = layout.copy_base
+        self.a2a_off_in_copy = layout.a2a_off_in_copy
         self.ro_offset = layout.ro_offset
         self.ro_slot_bytes = layout.ro_slot_bytes
         self.ws_offset = layout.ws_offset
@@ -471,6 +474,12 @@ class PCIeIslandRSAllReduce:
     def _run_prepared_a2a(
         self, launcher, inp, out, st, c, blocks, stream, *, active_blocks=None
     ):
+        a2a_kwargs = (
+            {"a2a_off": self.a2a_off_in_copy}
+            if getattr(launcher, "_accepts_a2a_off", False) is True
+            and hasattr(self, "a2a_off_in_copy")
+            else {}
+        )
         with torch.cuda.device(self.device):
             launcher(
                 self._slab_ptrs,
@@ -485,6 +494,7 @@ class PCIeIslandRSAllReduce:
                 blocks,
                 stream,
                 active_blocks=active_blocks,
+                **a2a_kwargs,
             )
         return out
 
@@ -518,6 +528,13 @@ class PCIeIslandRSAllReduce:
                     )
                 return out
             launcher = launcher._island_rs_fallback
+        ws_kwargs = (
+            {"ws_offset": self.ws_offset, "ws_slot_bytes": self.ws_slot_bytes}
+            if getattr(launcher, "_accepts_ws_region", False) is True
+            and hasattr(self, "ws_offset")
+            and hasattr(self, "ws_slot_bytes")
+            else {}
+        )
         with torch.cuda.device(self.device):
             launcher(
                 self._slab_ptrs,
@@ -535,6 +552,7 @@ class PCIeIslandRSAllReduce:
                 timing_calls=0 if records is None else records.shape[0],
                 timing_blocks=0 if records is None else records.shape[1],
                 timing_slices=0 if records is None else records.shape[3],
+                **ws_kwargs,
             )
         return out
 

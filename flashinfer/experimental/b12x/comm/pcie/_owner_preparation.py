@@ -8,7 +8,6 @@ there is no topology discovery or transport selection here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 
 from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
@@ -400,9 +399,9 @@ def query_from_runtime(
             bool(raw["island_ro_allreduce"])
             if raw.get("island_ro_allreduce") is not None
             else (
-                island_env_flag("B12X_PCIE_ISLAND_RO_ALLREDUCE", default=True)
-                if "B12X_PCIE_ISLAND_RO_ALLREDUCE" in os.environ
-                else bool(getattr(runtime, "ro_allreduce_enabled", True))
+                bool(runtime.ro_allreduce_enabled)
+                if hasattr(runtime, "ro_allreduce_enabled")
+                else island_env_flag("B12X_PCIE_ISLAND_RO_ALLREDUCE", default=False)
             )
         )
         controls = {
@@ -477,9 +476,9 @@ def query_from_runtime(
                 bool(raw["a2a_bulk"])
                 if raw.get("a2a_bulk") is not None
                 else (
-                    island_env_flag("B12X_PCIE_ISLAND_A2A_BULK", default=True)
-                    if "B12X_PCIE_ISLAND_A2A_BULK" in os.environ
-                    else bool(getattr(runtime, "a2a_bulk_enabled", True))
+                    bool(runtime.a2a_bulk_enabled)
+                    if hasattr(runtime, "a2a_bulk_enabled")
+                    else island_env_flag("B12X_PCIE_ISLAND_A2A_BULK", default=False)
                 )
             )
         setup = {
@@ -612,7 +611,7 @@ def compile_owner_surface(query_payload, ordinal):
                 and call.get("cross_island_push", False)
                 and not call.get("cross_island_rsag", False)
                 and int(call["threads"]) == 256
-                and bool(call.get("island_ro_allreduce", True))
+                and bool(call.get("island_ro_allreduce", False))
             ):
                 from ._island_ro_cute import (
                     get_island_ro_allreduce_launcher,
@@ -691,7 +690,7 @@ def compile_owner_surface(query_payload, ordinal):
                 query.rank,
                 call["threads"],
                 ordinal,
-                a2a_bulk=bool(call.get("a2a_bulk", True)),
+                a2a_bulk=bool(call.get("a2a_bulk", False)),
             )
     raise ValueError(f"unsupported PCIe owner surface {query.surface!r}")
 

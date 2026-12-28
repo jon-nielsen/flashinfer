@@ -57,8 +57,10 @@ from ._island_slab_layout import (
     A2A_HOP1_FLAGS_OFF as _A2A_HOP1_FLAGS_OFF,
     A2A_HOP2_FLAGS_OFF as _A2A_HOP2_FLAGS_OFF,
     COPY_FLAG_BYTES as _FLAG_BYTES,
+    a2a_off_for_quarter_capacity,
     copy_scratch_bytes,
     island_slab_layout_from_final,
+    ws_region_from_final,
 )
 
 
@@ -753,7 +755,12 @@ class PacketPrograms:
         self.run = run
 
     def bind(self, transport):
-        return attach_programs(partial(self.run, transport), self)
+        bound = attach_programs(partial(self.run, transport), self)
+        if getattr(self.run, "_accepts_ws_region", False) is True:
+            bound._accepts_ws_region = True
+        if getattr(self.run, "_accepts_a2a_off", False) is True:
+            bound._accepts_a2a_off = True
+        return bound
 
 
 @program_cache
@@ -1149,18 +1156,22 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
             timing_calls=0,
             timing_blocks=0,
             timing_slices=0,
+            ws_offset=None,
+            ws_slot_bytes=None,
         ):
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = (int(elements) * 2) // 16
-            layout = island_slab_layout_from_final(final_offset, quarter_capacity)
-            ws_off, ws_slot_bytes = layout.ws_offset, layout.ws_slot_bytes
+            if ws_offset is None or ws_slot_bytes is None:
+                ws_off, ws_slot = ws_region_from_final(final_offset, quarter_capacity)
+            else:
+                ws_off, ws_slot = int(ws_offset), int(ws_slot_bytes)
             if (
                 int(elements) > 0
                 and int(elements) % 128 == 0
                 and sbytes % 16 == 0
                 and (int(input_address) | int(output_address)) % 16 == 0
                 and 1 <= ab <= WS_MAX_BLOCKS
-                and 19 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot_bytes
+                and 19 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot
             ):
                 cu_stream = cuda_stream_from_int_or_current(
                     None if stream is None else cuda_stream_to_int(stream)
@@ -1173,7 +1184,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                     _ptr(Uint32, input_address, 16),
                     _ptr(Uint32, output_address, 16),
                     Int64(ws_off),
-                    Int64(ws_slot_bytes),
+                    Int64(ws_slot),
                     Int64(sbytes // 16),
                     Int64(sbytes),
                     Int32(ab),
@@ -1199,6 +1210,7 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
                 timing_slices=timing_slices,
             )
 
+        run_ws._accepts_ws_region = True
         return attach_programs(PacketPrograms(run_ws), ws_kernel, fallback)
     del device_index
     if transport not in ("sm_local", "ce_local"):
@@ -1509,17 +1521,21 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
             timing_calls=0,
             timing_blocks=0,
             timing_slices=0,
+            ws_offset=None,
+            ws_slot_bytes=None,
         ):
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = int(elements) * 2
-            layout = island_slab_layout_from_final(final_offset, quarter_capacity)
-            ws_off, ws_slot_bytes = layout.ws_offset, layout.ws_slot_bytes
+            if ws_offset is None or ws_slot_bytes is None:
+                ws_off, ws_slot = ws_region_from_final(final_offset, quarter_capacity)
+            else:
+                ws_off, ws_slot = int(ws_offset), int(ws_slot_bytes)
             if (
                 int(elements) > 0
                 and sbytes % 16 == 0
                 and (int(input_address) | int(output_address)) % 16 == 0
                 and 1 <= ab <= WS_MAX_BLOCKS
-                and 16 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot_bytes
+                and 16 * sbytes + WS_FLAG_RESERVE_BYTES <= ws_slot
             ):
                 cu_stream = cuda_stream_from_int_or_current(
                     None if stream is None else cuda_stream_to_int(stream)
@@ -1532,7 +1548,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                     _ptr(Uint32, input_address, 16),
                     _ptr(Uint32, output_address, 16),
                     Int64(ws_off),
-                    Int64(ws_slot_bytes),
+                    Int64(ws_slot),
                     Int64(sbytes // 16),
                     Int64(sbytes),
                     Int32(ab),
@@ -1558,6 +1574,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
                 timing_slices=timing_slices,
             )
 
+        run_ws._accepts_ws_region = True
         return attach_programs(PacketPrograms(run_ws), ws_kernel, fallback)
     del device_index
     if transport not in ("sm_local", "ce_local"):
@@ -1831,7 +1848,7 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
 
 @program_cache
 def get_row_to_col_all_to_all_programs(
-    rank, threads, device_index, *, a2a_bulk: bool = True
+    rank, threads, device_index, *, a2a_bulk: bool = False
 ):
     del device_index
     a2a_bulk_enabled = bool(a2a_bulk)
@@ -1910,6 +1927,7 @@ def get_row_to_col_all_to_all_programs(
         timing_calls=0,
         timing_blocks=0,
         timing_slices=0,
+        a2a_off=None,
     ):
         del stage_offset, part_offset, timing_address, timing_blocks, timing_slices
         (
@@ -1956,8 +1974,11 @@ def get_row_to_col_all_to_all_programs(
             and (input_address | output_address) % 16 == 0
             and total_bytes <= (quarter_bytes // 2)
         ):
-            layout = island_slab_layout_from_final(final_offset, quarter_capacity)
-            a2a_off = layout.a2a_off_in_copy
+            resolved_a2a_off = (
+                a2a_off_for_quarter_capacity(quarter_capacity)
+                if a2a_off is None
+                else int(a2a_off)
+            )
             a2a_blocks = min(int(active_blocks), 32)
             require_min_compute_sms(
                 a2a_blocks, stream=cu_stream, owner="PCIe island A2A4x4Bulk"
@@ -1966,7 +1987,7 @@ def get_row_to_col_all_to_all_programs(
                 *(_ptr(Uint8, addr, 16) for addr in bases),
                 _ptr(Uint8, input_address, 16),
                 _ptr(Uint8, output_address, 16),
-                Int64(a2a_off),
+                Int64(resolved_a2a_off),
                 Int64(quarter_bytes),
                 Int64(st),
                 Int64(c_words // 4),
@@ -2032,6 +2053,7 @@ def get_row_to_col_all_to_all_programs(
         advance_owner(ptr32(slab_addresses[rank]), blocks, active_blocks, cu_stream)
         barrier()
 
+    run._accepts_a2a_off = True
     deps = (
         (advance_owner, pack_local, a2a_bulk_kernel, rendezvous, rendezvous3)
         if a2a_bulk_kernel is not None

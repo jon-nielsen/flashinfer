@@ -10,6 +10,7 @@ transient staging regions and persistent flag/epoch counters never drift or over
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import os
 
 ISLAND_SLAB_ALIGNMENT = 256
@@ -98,6 +99,24 @@ def ws_region_bytes(quarter_capacity_pairs: int) -> int:
     return RO_HEADER_BYTES + 2 * ws_slot_bytes_for_capacity(quarter_capacity_pairs)
 
 
+def ws_region_from_final(final_offset: int, quarter_capacity: int) -> tuple[int, int]:
+    """Compute `(ws_offset, ws_slot_bytes)` directly without building the full layout."""
+    qcap = int(quarter_capacity)
+    copy_base = align_up(int(final_offset) + qcap * 32)
+    ro_offset = align_up(copy_base + copy_scratch_bytes(qcap))
+    ws_offset = align_up(ro_offset + ro_region_bytes())
+    return ws_offset, ws_slot_bytes_for_capacity(qcap)
+
+
+def a2a_off_for_quarter_capacity(quarter_capacity: int) -> int:
+    """Compute `_A2A4x4Bulk` staging offset relative to `copy_base`."""
+    qcap = int(quarter_capacity)
+    quarter_bytes = qcap * 4
+    packet_bytes = quarter_bytes // 4
+    assembled = COPY_FLAG_BYTES + 10 * packet_bytes
+    return align_up(assembled + 4 * quarter_bytes)
+
+
 @dataclass(frozen=True)
 class IslandSlabLayout:
     """Complete disjoint byte layout of one TP16 island communicator slab."""
@@ -138,6 +157,7 @@ class IslandSlabLayout:
         )
 
 
+@lru_cache(maxsize=64)
 def island_slab_layout_from_final(
     final_offset: int,
     quarter_capacity: int,
@@ -193,6 +213,7 @@ def island_slab_layout_from_final(
     )
 
 
+@lru_cache(maxsize=64)
 def island_slab_layout(
     quarter_capacity: int, *, header_bytes: int = HEADER_BYTES
 ) -> IslandSlabLayout:
@@ -240,6 +261,7 @@ __all__ = [
     "RS_ARRIVED",
     "WS_FLAG_RESERVE_BYTES",
     "XS_ARRIVED",
+    "a2a_off_for_quarter_capacity",
     "align_up",
     "copy_scratch_bytes",
     "island_env_flag",
@@ -249,5 +271,6 @@ __all__ = [
     "ro_region_bytes",
     "ro_slot_bytes_for_capacity",
     "ws_region_bytes",
+    "ws_region_from_final",
     "ws_slot_bytes_for_capacity",
 ]
