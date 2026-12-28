@@ -168,7 +168,6 @@ class PCIeIslandRSAllReduce:
             "B12X_PCIE_ISLAND_A2A_BULK", default=False
         )
         self.default_sm_budget = min(int(self.blocks), int(sms))
-        self._ro_sm_budget_cache: dict[tuple[int, int], int] = {}
 
         # Quarter stride in BF16x2 words. Every transient region has two slots
         # selected by the device generation so a rank cannot overwrite data a
@@ -511,10 +510,16 @@ class PCIeIslandRSAllReduce:
         inp_ptr = int(inp.data_ptr())
         out_ptr = int(out.data_ptr())
         if getattr(launcher, "_is_island_ro_allreduce", False) is True:
-            # IslandRO issues 16-byte v4.u32 loads/stores and does not write
-            # group timing diagnostics; fall back to the prepared IslandRS
-            # launcher when pointers are only 4B-aligned or timing is attached.
-            if records is None and (inp_ptr | out_ptr) % 16 == 0:
+            if records is not None:
+                raise ValueError(
+                    "IslandRO all_reduce does not support bind_group_timing; "
+                    "disable B12X_PCIE_ISLAND_RO_ALLREDUCE or clear group timing "
+                    "uniformly across all ranks to avoid wire-protocol mismatch"
+                )
+            # Collective invariant: all 16 ranks must provide uniformly aligned
+            # (all 16B-aligned or all non-16B-aligned) operands so every rank
+            # executes the same wire protocol (IslandRO vs IslandRS fallback).
+            if (inp_ptr | out_ptr) % 16 == 0:
                 with torch.cuda.device(self.device):
                     launcher(
                         self._slab_ptrs,
@@ -524,7 +529,9 @@ class PCIeIslandRSAllReduce:
                         self.ro_slot_bytes,
                         inp.numel(),
                         stream=stream,
-                        active_blocks=blocks if active_blocks is None else active_blocks,
+                        active_blocks=blocks
+                        if active_blocks is None
+                        else active_blocks,
                     )
                 return out
             launcher = launcher._island_rs_fallback

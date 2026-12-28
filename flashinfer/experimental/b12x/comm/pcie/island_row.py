@@ -33,7 +33,9 @@ def _copy_cross_offset(final, capacity, parity):
         (final + capacity.to(tl.int64) * 32 + ISLAND_SLAB_ALIGN - 1)
         // ISLAND_SLAB_ALIGN
     ) * ISLAND_SLAB_ALIGN
-    return copy_base + COPY_FLAG_BYTES + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+    return (
+        copy_base + COPY_FLAG_BYTES + parity.to(tl.int64) * capacity.to(tl.int64) * 12
+    )
 
 
 @triton.jit
@@ -688,7 +690,12 @@ def _copy_packets_add(source, addend, destination, packets: tl.constexpr):
         DONE:
     }""",
         constraints="=r,l,l,l,r",
-        args=[source.to(tl.uint64), addend.to(tl.uint64), destination.to(tl.uint64), packets],
+        args=[
+            source.to(tl.uint64),
+            addend.to(tl.uint64),
+            destination.to(tl.uint64),
+            packets,
+        ],
         dtype=tl.uint32,
         is_pure=False,
         pack=1,
@@ -887,7 +894,9 @@ def reduce_rows(
                     )
             tl.debug_barrier()
             if USE_GRID:
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 1, LANE, LOCAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 1, LANE, LOCAL_READY, LANE
+                )
             else:
                 _signal_peers_nosleep(L0, L1, L2, L3, own, row, gen, LANE, LOCAL_READY)
             tl.debug_barrier()
@@ -948,7 +957,9 @@ def reduce_rows(
             col_me = (4 * row + LANE) * qbytes
             if PROTOCOL == 4:
                 # Per-CTA 3-barrier XOR-rotated Cross-Pull (ld.global.cv) + direct SUM4 (own, lp1, lp2, lp3)
-                _signal_peers_nosleep(X0, X1, X2, X3, own, row, gen * 2, ISLAND, CROSS_READY)
+                _signal_peers_nosleep(
+                    X0, X1, X2, X3, own, row, gen * 2, ISLAND, CROSS_READY
+                )
                 tl.debug_barrier()
                 _sum_four_rot_nc(
                     X0 + po + row * qbytes,
@@ -982,7 +993,9 @@ def reduce_rows(
                     packets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets(
                     own + po + row * qbytes,
@@ -995,12 +1008,30 @@ def reduce_rows(
                     packets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
-                x0 = own + po + row * qbytes if ISLAND == 0 else own + xo + (0 * ROWS + row) * qbytes
-                x1 = own + po + row * qbytes if ISLAND == 1 else own + xo + ((1 if 1 < ISLAND else 0) * ROWS + row) * qbytes
-                x2 = own + po + row * qbytes if ISLAND == 2 else own + xo + ((2 if 2 < ISLAND else 1) * ROWS + row) * qbytes
-                x3 = own + po + row * qbytes if ISLAND == 3 else own + xo + (2 * ROWS + row) * qbytes
+                x0 = (
+                    own + po + row * qbytes
+                    if ISLAND == 0
+                    else own + xo + (0 * ROWS + row) * qbytes
+                )
+                x1 = (
+                    own + po + row * qbytes
+                    if ISLAND == 1
+                    else own + xo + ((1 if 1 < ISLAND else 0) * ROWS + row) * qbytes
+                )
+                x2 = (
+                    own + po + row * qbytes
+                    if ISLAND == 2
+                    else own + xo + ((2 if 2 < ISLAND else 1) * ROWS + row) * qbytes
+                )
+                x3 = (
+                    own + po + row * qbytes
+                    if ISLAND == 3
+                    else own + xo + (2 * ROWS + row) * qbytes
+                )
                 tl.inline_asm_elementwise(
                     asm=SUM_FOUR,
                     constraints="=r,l,l,l,l,l,l,l,l,r",
@@ -1020,13 +1051,17 @@ def reduce_rows(
                     pack=1,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE
+                )
                 tl.debug_barrier()
             elif PROTOCOL == 2:
                 # Hybrid: Cross-island Scatter-PULL + Gather-PULL (4 barriers total)
                 sbytes: tl.constexpr = qbytes // 4
                 spackets: tl.constexpr = packets // 4
-                _grid_peers_sync_fast(X0, X1, X2, X3, own, ROWS, epoch + 2, ISLAND, CROSS_READY, LANE)
+                _grid_peers_sync_fast(
+                    X0, X1, X2, X3, own, ROWS, epoch + 2, ISLAND, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 slice_off = row * qbytes + ISLAND * sbytes
                 tl.inline_asm_elementwise(
@@ -1045,7 +1080,9 @@ def reduce_rows(
                     pack=1,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(X0, X1, X2, X3, own, ROWS, epoch + 3, ISLAND, CROSS_READY, LANE)
+                _grid_peers_sync_fast(
+                    X0, X1, X2, X3, own, ROWS, epoch + 3, ISLAND, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 for j in tl.static_range(4):
                     if j != ISLAND:
@@ -1064,7 +1101,9 @@ def reduce_rows(
                     packets,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 4, LANE, FINAL_READY, LANE
+                )
                 tl.debug_barrier()
             else:
                 # PROTOCOL == 3: 4-step scattered strict 1-to-1 + fast sync + SUM4 + COPY4 + COPY3 (6 barriers)
@@ -1086,7 +1125,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp1, own, ROWS, epoch + 2, ISLAND, x1_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets(
                     own + po + row * qbytes + x2_id * sbytes,
@@ -1099,7 +1140,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp2, own, ROWS, epoch + 3, ISLAND, x2_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 xbase = own + so + (ROWS * LANE + row) * qbytes
                 own_slice = own + po + row * qbytes + ISLAND * sbytes
@@ -1129,7 +1172,9 @@ def reduce_rows(
                 tl.debug_barrier()
                 _copy_packets(own + fo + dst_off, xp2 + fo + dst_off, spackets)
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp2, own, ROWS, epoch + 4, ISLAND, x2_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp2, own, ROWS, epoch + 4, ISLAND, x2_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets(own + fo + dst_off, xp1 + fo + dst_off, spackets)
                 _copy_packets_four(
@@ -1141,7 +1186,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_pair_sync_fast(xp1, own, ROWS, epoch + 5, ISLAND, x1_id, CROSS_READY, LANE)
+                _grid_pair_sync_fast(
+                    xp1, own, ROWS, epoch + 5, ISLAND, x1_id, CROSS_READY, LANE
+                )
                 tl.debug_barrier()
                 _copy_packets_three(
                     own + fo + col_me + x1_id * sbytes,
@@ -1158,7 +1205,9 @@ def reduce_rows(
                     spackets,
                 )
                 tl.debug_barrier()
-                _grid_peers_sync_fast(L0, L1, L2, L3, own, ROWS, epoch + 6, LANE, FINAL_READY, LANE)
+                _grid_peers_sync_fast(
+                    L0, L1, L2, L3, own, ROWS, epoch + 6, LANE, FINAL_READY, LANE
+                )
                 tl.debug_barrier()
             if WRITE_OUTPUT:
                 for q in tl.static_range(4):
@@ -1582,7 +1631,10 @@ class RowReduction:
         from .pcie_island_rs import _validate_output_overlap
 
         owner = self.owner
-        if not owner.should_allreduce(source) or source.shape != (self.rows, self.width):
+        if not owner.should_allreduce(source) or source.shape != (
+            self.rows,
+            self.width,
+        ):
             raise ValueError(
                 f"PCIe reduction source must be {self.rows} contiguous BF16 rows on its owner"
             )
@@ -1644,10 +1696,22 @@ class TP8RoRowReduction:
             if not state.device_slot_selection:
                 state.slot_bias = state.eager_slot & 1
                 state.device_slot_selection = True
-            return True, int(state.slot_bias) & 1, 0, int(state.eager_tables[0]), int(state.signal_table_address)
+            return (
+                True,
+                int(state.slot_bias) & 1,
+                0,
+                int(state.eager_tables[0]),
+                int(state.signal_table_address),
+            )
         slot = int(state.eager_slot) & 1
         state.eager_slot ^= 1
-        return False, 0, slot, int(state.eager_tables[0]), int(state.signal_table_address)
+        return (
+            False,
+            0,
+            slot,
+            int(state.eager_tables[0]),
+            int(state.signal_table_address),
+        )
 
 
 def prepared_rows(plan, *, rows, width, threads):

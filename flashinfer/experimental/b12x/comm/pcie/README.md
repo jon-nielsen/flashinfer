@@ -17,7 +17,7 @@ tuning keys. Every caller still binds its own serving operands.
 | DCP `all_gather_heads`, TP4/8/16 | Ring on TP4/8/16; phased, recursive, and TP8 2+2+4 push (`dcp_topo224_push`) profiles on TP8/16, on SM120 devices with at least 64 SMs; opt-in 2-hop 4-GPU-island push (`_gather_push_twohop`, `B12X_PCIE_A2A_TWOHOP_GATHER=1` / `gather_twohop=True`, default off) with non-posted MRd-drained pair barriers on TP8/16 when `batch * local_packs >= 4096` |
 | DCP `lse_reduce_scatter`, TP4 | Direct and XOR pairwise push schedules |
 | BF16 two-shot push, TP4 | Direct and XOR pairwise payload schedules |
-| IslandRS `all_reduce`, TP16 | Thread and active-CTA counts; SM transports combining local pull or push with cross-island full reduction, reduce-scatter/all-gather, or cross-island push; opt-in zero-fence Lamport `IslandRO` (`ro_offset`, `+0.0 -> -0.0` sentinel, `B12X_PCIE_ISLAND_RO_ALLREDUCE=1`, default off, runtime 16B alignment & group-timing fallback to `_IslandRSLaunch`); hybrid local SM writes and cross-island copy-engine transfers |
+| IslandRS `all_reduce`, TP16 | Thread and active-CTA counts; SM transports combining local pull or push with cross-island full reduction, reduce-scatter/all-gather, or cross-island push; opt-in zero-fence Lamport `IslandRO` (`ro_offset`, `+0.0 -> -0.0` sentinel, `B12X_PCIE_ISLAND_RO_ALLREDUCE=1`, default off, rejects `bind_group_timing`, uniform-rank 16B alignment fallback to `_IslandRSLaunch`); hybrid local SM writes and cross-island copy-engine transfers |
 | IslandRS `reduce_scatter` / `all_gather` / `row_to_col_all_to_all`, TP16 | `sm_local` and `ce_local` packet transports; opt-in `ws_ro` single-kernel warp-specialized RS/AG (`ws_offset`, default `active_blocks=32`, non-posted MRd drain, runtime 16B fallback to `sm_local`); opt-in `_A2A4x4Bulk` single-kernel 2-hop `row_to_col_all_to_all` (`B12X_PCIE_ISLAND_A2A_BULK=1`, default off, non-posted MRd drain) |
 
 Payload-ready transports require their reserved incoming slots, BF16 support,
@@ -102,9 +102,10 @@ Shared slab layout is defined centrally in `_island_slab_layout.py`:
   default off, resolved into `PcieQuery.call["island_ro_allreduce"]`) and opt-in
   fused decode epilogues (`B12X_PCIE_ISLAND_RO_FUSED=1`, default off, resolved
   onto the runtime owner; `run_island_mix7168` keeps `mode == 0` on the standard
-  IslandV4 launcher). At runtime, `PCIeIslandRSAllReduce._run_prepared` falls
-  back to the prepared `_IslandRSLaunch` whenever either operand is only 4-byte
-  aligned or `bind_group_timing` is active.
+  IslandV4 launcher). `IslandRO` raises `ValueError` if `bind_group_timing` is
+  attached; where runtime 16-byte alignment fallback is retained (`IslandRO`,
+  `ws_ro`, `_A2A4x4Bulk`), all 16 ranks must pass uniformly aligned operands so
+  every rank enters the same wire protocol.
 - Isolated 2-slot warp-specialized RS/AG storage resides at `ws_offset`
   (`ws_region_bytes(quarter_capacity)`) for `transport="ws_ro"` (default
   `active_blocks=32`, falling back to `sm_local` when pointers or sizes are not

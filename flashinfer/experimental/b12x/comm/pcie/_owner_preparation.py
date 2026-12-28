@@ -22,7 +22,6 @@ from b12x.preparation import (
     PreparedCall,
 )
 
-from ._island_slab_layout import island_env_flag
 from ._tuning import PcieConfig, PcieQuery, TUNING
 
 _COMPONENT = "comm.pcie"
@@ -398,11 +397,7 @@ def query_from_runtime(
         ro_allreduce = (
             bool(raw["island_ro_allreduce"])
             if raw.get("island_ro_allreduce") is not None
-            else (
-                bool(runtime.ro_allreduce_enabled)
-                if hasattr(runtime, "ro_allreduce_enabled")
-                else island_env_flag("B12X_PCIE_ISLAND_RO_ALLREDUCE", default=False)
-            )
+            else bool(getattr(runtime, "ro_allreduce_enabled", False))
         )
         controls = {
             "threads": int(runtime.threads),
@@ -475,11 +470,7 @@ def query_from_runtime(
             controls["a2a_bulk"] = (
                 bool(raw["a2a_bulk"])
                 if raw.get("a2a_bulk") is not None
-                else (
-                    bool(runtime.a2a_bulk_enabled)
-                    if hasattr(runtime, "a2a_bulk_enabled")
-                    else island_env_flag("B12X_PCIE_ISLAND_A2A_BULK", default=False)
-                )
+                else bool(getattr(runtime, "a2a_bulk_enabled", False))
             )
         setup = {
             "max_elements": int(runtime.max_elements),

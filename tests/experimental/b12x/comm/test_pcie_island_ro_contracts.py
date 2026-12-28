@@ -12,12 +12,14 @@ from b12x.comm.pcie import (
     _cute_intrinsics,
     _dcp_a2a_cute,
     _dcp_preparation,
+    _gather_preparation,
     _island_copy,
     _island_ro_cute,
     _island_slab_layout,
     _island_ws_cute,
     _kimi_route_cute,
     _owner_preparation,
+    _preparation,
     _row_reductions,
     _tuning,
     _vocab_argmax_cute,
@@ -83,8 +85,7 @@ def test_unified_island_slab_layout_regions_are_disjoint(max_elements: int) -> N
     # Persistent _A2A4x4Bulk epoch + hop1/hop2 flags reside in [256, 3584) < 4096.
     a2a_flag_start = _island_slab_layout.A2A_EPOCH_OFF
     a2a_flag_end = (
-        _island_slab_layout.A2A_HOP2_FLAGS_OFF
-        + 2 * _island_slab_layout.MAX_BLOCKS * 12
+        _island_slab_layout.A2A_HOP2_FLAGS_OFF + 2 * _island_slab_layout.MAX_BLOCKS * 12
     )
     assert a2a_flag_start == 256
     assert a2a_flag_end == 3584
@@ -117,9 +118,14 @@ def test_island_row_uses_shared_copy_flag_bytes_and_drops_dead_ro_param() -> Non
 
     helper_src = inspect.getsource(island_row._copy_cross_offset.fn)
     assert "COPY_FLAG_BYTES" in helper_src
-    assert int(island_row.COPY_FLAG_BYTES) == _island_slab_layout.COPY_FLAG_BYTES == 4096
+    assert (
+        int(island_row.COPY_FLAG_BYTES) == _island_slab_layout.COPY_FLAG_BYTES == 4096
+    )
 
-    assert len(inspect.signature(_island_ro_cute.ro_slot_bytes_for_capacity).parameters) == 0
+    assert (
+        len(inspect.signature(_island_ro_cute.ro_slot_bytes_for_capacity).parameters)
+        == 0
+    )
     assert len(inspect.signature(_island_ro_cute.ro_region_bytes).parameters) == 0
 
 
@@ -145,7 +151,6 @@ def _make_fake_island_owner(
     owner.a2a_bulk_enabled = a2a_bulk_enabled
     if default_sm_budget is not None:
         owner.default_sm_budget = default_sm_budget
-    owner._ro_sm_budget_cache = {}
     layout = _island_slab_layout.island_slab_layout_for_max_elements(owner.max_elements)
     owner.quarter_capacity = layout.quarter_capacity
     owner.stage_offset = layout.stage_offset
@@ -256,30 +261,64 @@ def test_island_ro_allreduce_runtime_16b_alignment_and_timing_fallback(
         assert getattr(launcher, "_is_island_ro_allreduce", False) is True
 
         # 16B-aligned input & output -> IslandRO fast path.
-        owner._run_prepared(launcher, aligned_inp, aligned_out, 64, None, active_blocks=8)
+        owner._run_prepared(
+            launcher, aligned_inp, aligned_out, 64, None, active_blocks=8
+        )
         assert len(ro_calls) == 1
         assert len(rs_calls) == 0
 
         # 4B-aligned output -> falls back to IslandRS without invoking IslandRO.
-        owner._run_prepared(launcher, aligned_inp, unaligned_out, 64, None, active_blocks=8)
+        owner._run_prepared(
+            launcher, aligned_inp, unaligned_out, 64, None, active_blocks=8
+        )
         assert len(ro_calls) == 1
         assert len(rs_calls) == 1
         assert rs_calls[-1] == (aligned_inp.data_ptr(), unaligned_out.data_ptr(), 0)
 
         # 4B-aligned input -> falls back to IslandRS without invoking IslandRO.
-        owner._run_prepared(launcher, unaligned_inp, aligned_out, 64, None, active_blocks=8)
+        owner._run_prepared(
+            launcher, unaligned_inp, aligned_out, 64, None, active_blocks=8
+        )
         assert len(ro_calls) == 1
         assert len(rs_calls) == 2
 
-        # Group timing attached -> bypasses IslandRO and forwards timing_address to IslandRS.
+        # Group timing attached -> rejects loudly rather than silently switching wire protocol per rank.
         records = torch.zeros((2, 64, 4, 1, 16), dtype=torch.int64)
         owner.bind_group_timing(records)
-        owner._run_prepared(launcher, aligned_inp, aligned_out, 64, None, active_blocks=8)
+        with pytest.raises(ValueError, match="bind_group_timing"):
+            owner._run_prepared(
+                launcher, aligned_inp, aligned_out, 64, None, active_blocks=8
+            )
         assert len(ro_calls) == 1
-        assert len(rs_calls) == 3
-        assert rs_calls[-1][2] == records.data_ptr()
+        assert len(rs_calls) == 2
     finally:
         _owner_preparation.compile_owner_surface.cache_clear()
+
+
+def test_ws_ro_rejects_timing_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ws_ro reduce_scatter and all_gather reject timing_calls > 0 (matching _setup_packet_context)."""
+    from b12x._lib.compile_plan import attach_programs
+
+    dummy_kernel = attach_programs(lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(_island_ws_cute, "get_ws_rs_kernel", lambda *_a: dummy_kernel)
+    monkeypatch.setattr(_island_ws_cute, "get_ws_ag_kernel", lambda *_a: dummy_kernel)
+    monkeypatch.setattr(_island_copy, "_compile", lambda *_a, **_kw: dummy_kernel)
+
+    _island_copy.get_reduce_scatter_programs.cache_clear()
+    _island_copy.get_all_gather_programs.cache_clear()
+    try:
+        rs_prog = _island_copy.get_reduce_scatter_programs(
+            0, 1024, 0, transport="ws_ro"
+        )
+        ag_prog = _island_copy.get_all_gather_programs(0, 1024, 0, transport="ws_ro")
+        slabs = tuple(256 * (i + 1) for i in range(16))
+        with pytest.raises(ValueError, match="no CTA timing records"):
+            rs_prog.run(None, slabs, 256, 512, 0, 0, 0, 256, 128, 64, timing_calls=1)
+        with pytest.raises(ValueError, match="no CTA timing records"):
+            ag_prog.run(None, slabs, 256, 512, 0, 0, 0, 256, 128, 64, timing_calls=1)
+    finally:
+        _island_copy.get_reduce_scatter_programs.cache_clear()
+        _island_copy.get_all_gather_programs.cache_clear()
 
 
 def test_get_island_ro_allreduce_launcher_rejects_4b_aligned_pointers_directly(
@@ -326,31 +365,25 @@ def test_island_ro_and_a2a_env_flags_participate_in_query_and_compile_cache(
     assert "os.getenv" not in fused_src
     assert "import " not in fused_src
 
-    # Verify all new island transports default to opt-in (False) when env is unset.
+    # Verify _owner_preparation has zero env-var reads and island_env_flag defaults to False.
+    owner_prep_src = inspect.getsource(_owner_preparation)
+    assert "os.environ" not in owner_prep_src
+    assert "os.getenv" not in owner_prep_src
+    assert "island_env_flag" not in owner_prep_src
+
     monkeypatch.delenv("B12X_PCIE_ISLAND_RO_ALLREDUCE", raising=False)
     monkeypatch.delenv("B12X_PCIE_ISLAND_RO_FUSED", raising=False)
     monkeypatch.delenv("B12X_PCIE_ISLAND_A2A_BULK", raising=False)
-    assert (
-        _island_slab_layout.island_env_flag(
-            "B12X_PCIE_ISLAND_RO_ALLREDUCE", default=False
-        )
-        is False
-    )
-    assert (
-        _island_slab_layout.island_env_flag("B12X_PCIE_ISLAND_RO_FUSED", default=False)
-        is False
-    )
-    assert (
-        _island_slab_layout.island_env_flag("B12X_PCIE_ISLAND_A2A_BULK", default=False)
-        is False
-    )
+    assert _island_slab_layout.island_env_flag("B12X_PCIE_ISLAND_RO_ALLREDUCE") is False
+    assert _island_slab_layout.island_env_flag("B12X_PCIE_ISLAND_RO_FUSED") is False
+    assert _island_slab_layout.island_env_flag("B12X_PCIE_ISLAND_A2A_BULK") is False
 
     storage = torch.empty(128, dtype=torch.bfloat16)
     base_off = (16 - (storage.data_ptr() % 16)) % 16 // 2
     inp = storage[base_off : base_off + 64]
 
-    # When owner already carries resolved flags, query_from_runtime reads them
-    # directly without re-reading env vars; when absent on a bare mock, env fallback applies.
+    # query_from_runtime reads owner attributes directly (defaulting to False when absent)
+    # without consulting os.environ.
     owner_default = _make_fake_island_owner()
     owner_ro_on = _make_fake_island_owner(ro_allreduce_enabled=True)
     q_off = _owner_preparation.query_from_runtime(
@@ -363,30 +396,26 @@ def test_island_ro_and_a2a_env_flags_participate_in_query_and_compile_cache(
     assert q_on.call["island_ro_allreduce"] is True
     assert _tuning.TUNING.encode_query(q_on) != _tuning.TUNING.encode_query(q_off)
 
-    # Mock owner without resolved attribute falls back to island_env_flag(..., default=False).
+    # Partial mock owner without resolved attributes defaults to False even if env is set.
     bare_owner = _make_fake_island_owner()
     del bare_owner.ro_allreduce_enabled
     del bare_owner.a2a_bulk_enabled
+    monkeypatch.setenv("B12X_PCIE_ISLAND_RO_ALLREDUCE", "1")
+    monkeypatch.setenv("B12X_PCIE_ISLAND_A2A_BULK", "1")
     assert (
         _owner_preparation.query_from_runtime(
             bare_owner, surface="PCIeIslandRSAllReduce.all_reduce", call={"inp": inp}
         ).call["island_ro_allreduce"]
         is False
     )
-    monkeypatch.setenv("B12X_PCIE_ISLAND_RO_ALLREDUCE", "1")
-    assert (
-        _owner_preparation.query_from_runtime(
-            bare_owner, surface="PCIeIslandRSAllReduce.all_reduce", call={"inp": inp}
-        ).call["island_ro_allreduce"]
-        is True
-    )
-    # Owner with resolved ro_allreduce_enabled=False ignores env re-reads (deduplicated).
     assert (
         _owner_preparation.query_from_runtime(
             owner_default, surface="PCIeIslandRSAllReduce.all_reduce", call={"inp": inp}
         ).call["island_ro_allreduce"]
         is False
     )
+    monkeypatch.delenv("B12X_PCIE_ISLAND_RO_ALLREDUCE", raising=False)
+    monkeypatch.delenv("B12X_PCIE_ISLAND_A2A_BULK", raising=False)
 
     # Confirm compile_owner_surface produces distinct cached results for q_on vs q_off.
     q_on_push = replace(
@@ -469,7 +498,8 @@ def test_island_ro_and_a2a_env_flags_participate_in_query_and_compile_cache(
     monkeypatch.setattr(
         _island_copy,
         "get_row_to_col_all_to_all_programs",
-        lambda _r, _t, _o, *, a2a_bulk=False: seen_a2a_flags.append(bool(a2a_bulk)) or a2a_bulk,
+        lambda _r, _t, _o, *, a2a_bulk=False: seen_a2a_flags.append(bool(a2a_bulk))
+        or a2a_bulk,
     )
     _owner_preparation.compile_owner_surface.cache_clear()
     try:
@@ -605,7 +635,9 @@ def test_run_island_mix7168_mode0_falls_back_to_standard_launcher(
         std_modes.append(int(mode))
         return lambda *_args, **_kwargs: None
 
-    monkeypatch.setattr(_row_reductions, "get_island_ro_mix7168_launcher", fake_ro_getter)
+    monkeypatch.setattr(
+        _row_reductions, "get_island_ro_mix7168_launcher", fake_ro_getter
+    )
     monkeypatch.setattr(_row_reductions, "get_island_mix7168_launcher", fake_std_getter)
 
     owner_on = _make_fake_island_owner(ro_fused_enabled=True, default_sm_budget=64)
@@ -649,40 +681,56 @@ def test_run_island_mix7168_mode0_falls_back_to_standard_launcher(
 def test_use_island_ro_fused_caches_sm_budget_without_per_call_driver_probes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify _use_island_ro_fused avoids repeated get_visible_sm_count driver probes."""
+    """Verify _use_island_ro_fused fast-paths default stream 0 while honoring limits & green-ctx streams."""
     probes: list[tuple[int, object]] = []
+    live_sm = {"value": 24}
 
     def spy_visible_sms(device_index, *, stream=None):
         probes.append((int(device_index), stream))
-        return 40 if stream is None else (24 if stream.cuda_stream == 0x1111 else 12)
+        return live_sm["value"]
 
     monkeypatch.setattr(_row_reductions, "get_visible_sm_count", spy_visible_sms)
+    monkeypatch.setattr(_row_reductions, "active_sm_count_limit", lambda _d: None)
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda _d=None: SimpleNamespace(cuda_stream=0)
+    )
 
     owner = _make_fake_island_owner(ro_fused_enabled=True, default_sm_budget=48)
-    # Default stream uses cached owner.default_sm_budget with zero driver probes.
+    # Default stream 0 with no active_sm_count_limit uses cached owner.default_sm_budget (0 probes).
     for _ in range(5):
         assert _row_reductions._use_island_ro_fused(owner, 0, max_rows=32, rows=4) == 48
     assert probes == []
 
-    # Distinct non-default streams probe once each and reuse the memoized budget.
-    s1 = SimpleNamespace(cuda_stream=0x1111)
-    s2 = SimpleNamespace(cuda_stream=0x2222)
-    for _ in range(4):
-        assert (
-            _row_reductions._use_island_ro_fused(
-                owner, 0, max_rows=32, rows=4, stream=s1
-            )
-            == 24
-        )
+    # Active process-wide active_sm_count_limit bypasses default_sm_budget fast-path and clamps.
+    monkeypatch.setattr(_row_reductions, "active_sm_count_limit", lambda _d: 12)
+    live_sm["value"] = 48
+    assert _row_reductions._use_island_ro_fused(owner, 0, max_rows=32, rows=4) == 12
     assert len(probes) == 1
-    for _ in range(4):
-        assert (
-            _row_reductions._use_island_ro_fused(
-                owner, 0, max_rows=32, rows=4, stream=s2
-            )
-            == 12
-        )
+
+    # Non-default active current_stream with stream=None (e.g., green context) bypasses fast-path.
+    monkeypatch.setattr(_row_reductions, "active_sm_count_limit", lambda _d: None)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda _d=None: SimpleNamespace(cuda_stream=0x1111),
+    )
+    live_sm["value"] = 20
+    assert _row_reductions._use_island_ro_fused(owner, 0, max_rows=32, rows=4) == 20
     assert len(probes) == 2
+
+    # Recycled non-default stream handle reflects updated live SM count (no stale permanent cache).
+    s1 = SimpleNamespace(cuda_stream=0x2222)
+    live_sm["value"] = 28
+    assert (
+        _row_reductions._use_island_ro_fused(owner, 0, max_rows=32, rows=4, stream=s1)
+        == 28
+    )
+    live_sm["value"] = 14
+    assert (
+        _row_reductions._use_island_ro_fused(owner, 0, max_rows=32, rows=4, stream=s1)
+        == 14
+    )
+    assert len(probes) == 4
 
 
 def test_island_row_shard_transport_validation_in_tuning_validate_query() -> None:
@@ -698,7 +746,12 @@ def test_island_row_shard_transport_validation_in_tuning_validate_query() -> Non
                 rank=0,
                 topology="pcie_ipc",
                 call=FrozenMapping(
-                    dict(threads=1024, blocks=64, active_blocks=16, transport=good_transport)
+                    dict(
+                        threads=1024,
+                        blocks=64,
+                        active_blocks=16,
+                        transport=good_transport,
+                    )
                 ),
                 setup=FrozenMapping(dict(slab_bytes=4096)),
             )
@@ -710,7 +763,9 @@ def test_island_row_shard_transport_validation_in_tuning_validate_query() -> Non
             rank=0,
             topology="pcie_ipc",
             call=FrozenMapping(
-                dict(threads=1024, blocks=64, active_blocks=16, transport="invalid_mode")
+                dict(
+                    threads=1024, blocks=64, active_blocks=16, transport="invalid_mode"
+                )
             ),
             setup=FrozenMapping(dict(slab_bytes=4096)),
         )
@@ -724,7 +779,13 @@ def test_island_row_shard_transport_validation_in_tuning_validate_query() -> Non
         rank=0,
         topology="pcie_ipc",
         call=FrozenMapping(
-            dict(threads=1024, blocks=64, active_blocks=16, transport="sm_local", a2a_bulk=False)
+            dict(
+                threads=1024,
+                blocks=64,
+                active_blocks=16,
+                transport="sm_local",
+                a2a_bulk=False,
+            )
         ),
         setup=FrozenMapping(dict(slab_bytes=4096)),
     )
@@ -770,7 +831,9 @@ def test_island_owner_forwards_cached_ws_region_and_a2a_off(
 
     a2a_in = torch.empty((4, 32), dtype=torch.bfloat16)
     a2a_out = torch.empty((64, 2), dtype=torch.bfloat16)
-    owner._run_prepared_a2a(bound_a2a, a2a_in, a2a_out, 4, 2, 64, None, active_blocks=16)
+    owner._run_prepared_a2a(
+        bound_a2a, a2a_in, a2a_out, 4, 2, 64, None, active_blocks=16
+    )
     assert a2a_seen == [owner.a2a_off_in_copy]
 
 
@@ -789,8 +852,10 @@ def test_all_gather_heads_twohop_is_opt_in_and_topology_guarded(
     assert _dcp_a2a_cute._gather_twohop_enabled(4) is False
     monkeypatch.delenv("B12X_PCIE_A2A_TWOHOP_GATHER", raising=False)
 
-    def _make_dcp_owner(world_size: int, *, twohop: bool = False):
-        return SimpleNamespace(
+    def _make_dcp_owner(
+        world_size: int, *, twohop: bool | None = False, exchange_chunks: int = 0
+    ):
+        owner = SimpleNamespace(
             device=torch.device("cpu"),
             world_size=world_size,
             rank=0,
@@ -799,11 +864,13 @@ def test_all_gather_heads_twohop_is_opt_in_and_topology_guarded(
             heads_per_rank=2,
             head_dim=128,
             query_head_dim=128,
-            _slot_bytes=4096,
+            _slot_bytes=65536,
+            _exchange_chunks=exchange_chunks,
+            _exchange_offset=0,
+            _exchange_counter_offset=131072 if exchange_chunks else 0,
             _signal_ptrs=(0,) * world_size,
             _threads_override=0,
             _block_limit_override=0,
-            _gather_twohop_enabled=twohop,
             _resolve_launch_config=lambda *,
             threads,
             block_limit,
@@ -811,6 +878,9 @@ def test_all_gather_heads_twohop_is_opt_in_and_topology_guarded(
             explicit_block_limit=False,
             check_block_limit=True: (threads, block_limit),
         )
+        if twohop is not None:
+            owner._gather_twohop_enabled = twohop
+        return owner
 
     tp8 = _make_dcp_owner(8, twohop=False)
     inp8 = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
@@ -832,7 +902,9 @@ def test_all_gather_heads_twohop_is_opt_in_and_topology_guarded(
         call={"local_input": inp8, "out": out8, "threads": 256},
     )
     assert q_optin.call["gather_twohop"] is True
-    assert _tuning.TUNING.encode_query(q_optin) != _tuning.TUNING.encode_query(q_default)
+    assert _tuning.TUNING.encode_query(q_optin) != _tuning.TUNING.encode_query(
+        q_default
+    )
     _tuning.TUNING.validate_query(q_optin, None)
 
     # compile_dcp_surface forwards gather_twohop explicitly to _get_compiled_all_gather_heads.
@@ -860,7 +932,12 @@ def test_all_gather_heads_twohop_is_opt_in_and_topology_guarded(
         _dcp_preparation.query_from_runtime(
             tp4,
             surface="DcpAllToAll.all_gather_heads",
-            call={"local_input": inp4, "out": out4, "threads": 256, "gather_twohop": True},
+            call={
+                "local_input": inp4,
+                "out": out4,
+                "threads": 256,
+                "gather_twohop": True,
+            },
         )
     with pytest.raises(ValueError, match="gather_pull"):
         _dcp_preparation.query_from_runtime(
@@ -890,6 +967,60 @@ def test_all_gather_heads_twohop_is_opt_in_and_topology_guarded(
     with pytest.raises(ValueError, match="world_size in \\(8, 16\\)"):
         _tuning.TUNING.validate_query(bad_world_q, None)
 
+    # Canonical b12x.comm.pcie._preparation.plan() must succeed cleanly on TP8 and TP16
+    # with gather_twohop=True and B12X_PCIE_A2A_TWOHOP_GATHER=1 (without leaking into
+    # selected_* or dcp_word alternatives).
+    for ws, ex_chunks in ((8, 64), (16, 0)):
+        inp_ws = torch.zeros((4, 2, 128), dtype=torch.bfloat16)
+        out_ws = torch.zeros((4, ws * 2, 128), dtype=torch.bfloat16)
+        # Explicit gather_twohop=True with out provided and out=None.
+        owner_ws = _make_dcp_owner(ws, twohop=True, exchange_chunks=ex_chunks)
+        for out_arg in (out_ws, None):
+            q_ws = _dcp_preparation.query_from_runtime(
+                owner_ws,
+                surface="DcpAllToAll.all_gather_heads",
+                call={"local_input": inp_ws, "out": out_arg, "threads": 256},
+            )
+            planned = _preparation.plan(q_ws, runtime=owner_ws)
+            assert set(planned.query.alternatives.keys()) == {"dcp"}
+            assert planned.query.alternatives["dcp"]["call"]["gather_twohop"] is True
+
+        # Env-driven B12X_PCIE_A2A_TWOHOP_GATHER=1 through _preparation.plan().
+        monkeypatch.setenv("B12X_PCIE_A2A_TWOHOP_GATHER", "1")
+        try:
+            bare_ws = _make_dcp_owner(ws, twohop=None, exchange_chunks=ex_chunks)
+            q_env = _dcp_preparation.query_from_runtime(
+                bare_ws,
+                surface="DcpAllToAll.all_gather_heads",
+                call={"local_input": inp_ws, "out": out_ws, "threads": 256},
+            )
+            planned_env = _preparation.plan(q_env, runtime=bare_ws)
+            assert set(planned_env.query.alternatives.keys()) == {"dcp"}
+            assert (
+                planned_env.query.alternatives["dcp"]["call"]["gather_twohop"] is True
+            )
+        finally:
+            monkeypatch.delenv("B12X_PCIE_A2A_TWOHOP_GATHER", raising=False)
+
+    # _gather_preparation.validate_query also rejects gather_twohop=True directly.
+    bad_selected = replace(
+        q_optin,
+        call=FrozenMapping(
+            dict(
+                q_optin.call,
+                gather_transport="selected_ring",
+                block_limit=8,
+                submode="barrier",
+                active_blocks=8,
+                threads=128,
+            )
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="selected gather does not support gather_twohop"
+    ):
+        _gather_preparation.validate_query(bad_selected)
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA GPU")
 def test_cuda_flush_and_store_release_preserves_0x7fffffff_wraparound() -> None:
@@ -913,7 +1044,9 @@ def test_cuda_flush_and_store_release_preserves_0x7fffffff_wraparound() -> None:
 
     device = torch.device("cuda", 0)
     word = torch.empty((1,), dtype=torch.int32, device=device)
-    ptr = make_ptr(cutlass.Uint32, word.data_ptr(), cute.AddressSpace.gmem, assumed_align=4)
+    ptr = make_ptr(
+        cutlass.Uint32, word.data_ptr(), cute.AddressSpace.gmem, assumed_align=4
+    )
     compiled = cute.compile(_launch, ptr, Uint32(0), current_cuda_stream())
 
     transitions = (
@@ -924,7 +1057,9 @@ def test_cuda_flush_and_store_release_preserves_0x7fffffff_wraparound() -> None:
         (0x00000000, 0x7FFFFFFF),
     )
     for initial, published in transitions:
-        word.fill_(int(torch.tensor(initial, dtype=torch.uint32).view(torch.int32).item()))
+        word.fill_(
+            int(torch.tensor(initial, dtype=torch.uint32).view(torch.int32).item())
+        )
         compiled(ptr, Uint32(published), current_cuda_stream())
         torch.cuda.synchronize(device)
         observed = int(word.view(torch.uint32).item())

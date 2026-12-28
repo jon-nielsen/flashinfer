@@ -78,6 +78,7 @@ from ._island_v4_mix import (
     _triton_exp_f32,
 )
 
+
 @cute.jit
 def _publish_bf16_v4(
     address: Int64, w0: Uint32, w1: Uint32, w2: Uint32, w3: Uint32
@@ -127,9 +128,7 @@ def _wait_v4_nonzero_and_zero(address: Int64):
         | ((w3 & Uint32(0xFFFF0000)) == Uint32(0))
     ):
         w0, w1, w2, w3 = ld_relaxed_sys_global_v4_u32(address)
-    st_relaxed_sys_global_v4_u32(
-        address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-    )
+    st_relaxed_sys_global_v4_u32(address, Uint32(0), Uint32(0), Uint32(0), Uint32(0))
     return (
         _canon_negzero_u32(w0),
         _canon_negzero_u32(w1),
@@ -350,31 +349,81 @@ class _IslandROAllReduceLaunch:
     @cute.jit
     def __call__(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, out: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64,
-        q_v4: Int64, qbytes: Int64,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        q_v4: Int64,
+        qbytes: Int64,
         active_blocks: Int32,
         stream: cuda.CUstream,
     ) -> None:
         self.kernel(
-            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-            inp, out, ro_off, ro_slot_bytes, q_v4, qbytes,
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            out,
+            ro_off,
+            ro_slot_bytes,
+            q_v4,
+            qbytes,
         ).launch(grid=(active_blocks, 1, 1), block=(self._threads, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, out: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64,
-        q_v4: Int64, qbytes: Int64,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        out: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        q_v4: Int64,
+        qbytes: Int64,
     ) -> None:
         slabs = (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -386,9 +435,21 @@ class _IslandROAllReduceLaunch:
         gen, slot_base = _ro_enter_slot(self_base, ro_off, ro_slot_bytes, sh_gen, tidx)
 
         _island_ro_push_full_to_final(
-            slabs, self_base, inp, inp, slot_base, q_v4, qbytes,
-            bidx, tidx, self._island, self._lane, ab, self._threads,
-            False, False,
+            slabs,
+            self_base,
+            inp,
+            inp,
+            slot_base,
+            q_v4,
+            qbytes,
+            bidx,
+            tidx,
+            self._island,
+            self._lane,
+            ab,
+            self._threads,
+            False,
+            False,
         )
 
         f_off = slot_base + Int64(8) * qbytes
@@ -406,7 +467,10 @@ class _IslandROAllReduceLaunch:
             )
             st_global_v4_u32(
                 out_addr + Int64(self._lane) * qbytes + idx * Int64(16),
-                w_own[0], w_own[1], w_own[2], w_own[3],
+                w_own[0],
+                w_own[1],
+                w_own[2],
+                w_own[3],
             )
             for d in cutlass.range_constexpr(1, 4):
                 dl = self._lane ^ d
@@ -425,7 +489,9 @@ class _IslandROAllReduceLaunch:
 # 2. Fused IslandRO + RMSNorm(3584 -> 224), rows=1..64, ZERO fences/barriers!
 # =====================================================================
 class _IslandRONorm3584Launch:
-    def __init__(self, rank: int, rows: int, active_blocks: int, epi_ctas: int | None = None) -> None:
+    def __init__(
+        self, rank: int, rows: int, active_blocks: int, epi_ctas: int | None = None
+    ) -> None:
         self._rank = int(rank)
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
@@ -437,27 +503,85 @@ class _IslandRONorm3584Launch:
     @cute.jit
     def __call__(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, begin_ptr: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64, eps: Float32, stream: cuda.CUstream,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        weight: cute.Pointer,
+        out: cute.Pointer,
+        begin_ptr: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        eps: Float32,
+        stream: cuda.CUstream,
     ) -> None:
         self.kernel(
-            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-            inp, weight, out, begin_ptr, ro_off, ro_slot_bytes, eps,
-        ).launch(grid=(self._ab + self._epi_ctas, 1, 1), block=(256, 1, 1), stream=stream)
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            weight,
+            out,
+            begin_ptr,
+            ro_off,
+            ro_slot_bytes,
+            eps,
+        ).launch(
+            grid=(self._ab + self._epi_ctas, 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, weight: cute.Pointer, out: cute.Pointer, begin_ptr: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64, eps: Float32,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        weight: cute.Pointer,
+        out: cute.Pointer,
+        begin_ptr: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        eps: Float32,
     ) -> None:
         slabs = (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -465,9 +589,13 @@ class _IslandRONorm3584Launch:
         self_base = Int64(slabs[self._rank].toint())
         alloc = cutlass.utils.SmemAllocator()
         sh_gen = alloc.allocate_tensor(Uint32, cute.make_layout((1,)), byte_alignment=4)
-        sh_red = alloc.allocate_tensor(Float32, cute.make_layout((32,)), byte_alignment=16)
+        sh_red = alloc.allocate_tensor(
+            Float32, cute.make_layout((32,)), byte_alignment=16
+        )
         # Cache 3584 BF16 = 448 v4 = 1792 u32 in SMEM (7 KiB) so final_off is read & zeroed once.
-        sh_row = alloc.allocate_tensor(Uint32, cute.make_layout((1792,)), byte_alignment=16)
+        sh_row = alloc.allocate_tensor(
+            Uint32, cute.make_layout((1792,)), byte_alignment=16
+        )
 
         gen, slot_base = _ro_enter_slot(self_base, ro_off, ro_slot_bytes, sh_gen, tidx)
         qbytes = Int64(self._rows * (3584 // 2))
@@ -475,9 +603,21 @@ class _IslandRONorm3584Launch:
 
         if bidx < Int32(self._ab):
             _island_ro_push_full_to_final(
-                slabs, self_base, inp, inp, slot_base, q_v4, qbytes,
-                bidx, tidx, self._island, self._lane, Int32(self._ab), 256,
-                False, True,
+                slabs,
+                self_base,
+                inp,
+                inp,
+                slot_base,
+                q_v4,
+                qbytes,
+                bidx,
+                tidx,
+                self._island,
+                self._lane,
+                Int32(self._ab),
+                256,
+                False,
+                True,
             )
         else:
             f_off = slot_base + Int64(8) * qbytes
@@ -524,12 +664,17 @@ class _IslandRONorm3584Launch:
                         )
                         nl, nh = unpack_bf16x2(np)
                         ow.append(
-                            pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
+                            pack_f32x2_to_bf16x2(
+                                _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                            )
                         )
                     st_global_v4_u32(
                         Int64(out.toint())
                         + (row * Int64(28) + Int64(tidx)) * Int64(16),
-                        ow[0], ow[1], ow[2], ow[3],
+                        ow[0],
+                        ow[1],
+                        ow[2],
+                        ow[3],
                     )
                 if cutlass.const_expr(self._rows > self._epi_ctas):
                     cute.arch.barrier()
@@ -542,7 +687,9 @@ class _IslandRONorm3584Launch:
 # 5. Fused IslandRO + ResAdd + RMSNorm(7168), rows=1..64, ZERO fences/barriers!
 # =====================================================================
 class _IslandROResNorm7168Launch:
-    def __init__(self, rank: int, rows: int, active_blocks: int, epi_ctas: int | None = None) -> None:
+    def __init__(
+        self, rank: int, rows: int, active_blocks: int, epi_ctas: int | None = None
+    ) -> None:
         self._rank = int(rank)
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
@@ -554,33 +701,96 @@ class _IslandROResNorm7168Launch:
     @cute.jit
     def __call__(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, residual: cute.Pointer, weight: cute.Pointer,
-        res_out: cute.Pointer, norm_out: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64,
-        res_stride: Int64, res_out_stride: Int64, norm_out_stride: Int64,
-        eps: Float32, stream: cuda.CUstream,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        residual: cute.Pointer,
+        weight: cute.Pointer,
+        res_out: cute.Pointer,
+        norm_out: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        res_stride: Int64,
+        res_out_stride: Int64,
+        norm_out_stride: Int64,
+        eps: Float32,
+        stream: cuda.CUstream,
     ) -> None:
         self.kernel(
-            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-            inp, residual, weight, res_out, norm_out,
-            ro_off, ro_slot_bytes, res_stride, res_out_stride, norm_out_stride, eps,
-        ).launch(grid=(self._ab + self._epi_ctas, 1, 1), block=(256, 1, 1), stream=stream)
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            residual,
+            weight,
+            res_out,
+            norm_out,
+            ro_off,
+            ro_slot_bytes,
+            res_stride,
+            res_out_stride,
+            norm_out_stride,
+            eps,
+        ).launch(
+            grid=(self._ab + self._epi_ctas, 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, residual: cute.Pointer, weight: cute.Pointer,
-        res_out: cute.Pointer, norm_out: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64,
-        res_stride: Int64, res_out_stride: Int64, norm_out_stride: Int64,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        residual: cute.Pointer,
+        weight: cute.Pointer,
+        res_out: cute.Pointer,
+        norm_out: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        res_stride: Int64,
+        res_out_stride: Int64,
+        norm_out_stride: Int64,
         eps: Float32,
     ) -> None:
         slabs = (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
@@ -589,7 +799,9 @@ class _IslandROResNorm7168Launch:
         self_base = Int64(slabs[self._rank].toint())
         alloc = cutlass.utils.SmemAllocator()
         sh_gen = alloc.allocate_tensor(Uint32, cute.make_layout((1,)), byte_alignment=4)
-        sh_red = alloc.allocate_tensor(Float32, cute.make_layout((32,)), byte_alignment=16)
+        sh_red = alloc.allocate_tensor(
+            Float32, cute.make_layout((32,)), byte_alignment=16
+        )
 
         gen, slot_base = _ro_enter_slot(self_base, ro_off, ro_slot_bytes, sh_gen, tidx)
         qbytes = Int64(self._rows * (7168 // 2))
@@ -597,9 +809,21 @@ class _IslandROResNorm7168Launch:
 
         if bidx < Int32(self._ab):
             _island_ro_push_full_to_final(
-                slabs, self_base, inp, inp, slot_base, q_v4, qbytes,
-                bidx, tidx, self._island, self._lane, Int32(self._ab), 256,
-                False, True,
+                slabs,
+                self_base,
+                inp,
+                inp,
+                slot_base,
+                q_v4,
+                qbytes,
+                bidx,
+                tidx,
+                self._island,
+                self._lane,
+                Int32(self._ab),
+                256,
+                False,
+                True,
             )
         else:
             f_off = slot_base + Int64(8) * qbytes
@@ -648,7 +872,9 @@ class _IslandROResNorm7168Launch:
                     for j in cutlass.range_constexpr(4):
                         rl, rh = unpack_bf16x2(rd[j])
                         sl, sh = unpack_bf16x2(rs_w[seg * 4 + j])
-                        p = pack_f32x2_to_bf16x2(_add_rn_f32(sl, rl), _add_rn_f32(sh, rh))
+                        p = pack_f32x2_to_bf16x2(
+                            _add_rn_f32(sl, rl), _add_rn_f32(sh, rh)
+                        )
                         pk.append(p)
                         ul, uh = unpack_bf16x2(p)
                         u[seg * 8 + j * 2] = ul
@@ -665,7 +891,9 @@ class _IslandROResNorm7168Launch:
                     for j in cutlass.range_constexpr(4):
                         rl, rh = unpack_bf16x2(rd[j])
                         sl, sh = unpack_bf16x2(rs_w[12 + j])
-                        p = pack_f32x2_to_bf16x2(_add_rn_f32(sl, rl), _add_rn_f32(sh, rh))
+                        p = pack_f32x2_to_bf16x2(
+                            _add_rn_f32(sl, rl), _add_rn_f32(sh, rh)
+                        )
                         pk.append(p)
                         ul, uh = unpack_bf16x2(p)
                         u[24 + j * 2] = ul
@@ -688,7 +916,9 @@ class _IslandROResNorm7168Launch:
                         )
                         nl, nh = unpack_bf16x2(np)
                         ow.append(
-                            pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
+                            pack_f32x2_to_bf16x2(
+                                _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                            )
                         )
                     st_global_v4_u32(
                         nout_addr + Int64(pidx) * Int64(16), ow[0], ow[1], ow[2], ow[3]
@@ -704,7 +934,9 @@ class _IslandROResNorm7168Launch:
                         )
                         nl, nh = unpack_bf16x2(np)
                         ow.append(
-                            pack_f32x2_to_bf16x2(_mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh))
+                            pack_f32x2_to_bf16x2(
+                                _mul_rn_f32(nl, wl), _mul_rn_f32(nh, wh)
+                            )
                         )
                     st_global_v4_u32(
                         nout_addr + Int64(pidx) * Int64(16), ow[0], ow[1], ow[2], ow[3]
@@ -737,7 +969,9 @@ class _IslandROMix7168Launch:
         epi_ctas: int | None = None,
     ) -> None:
         if mode not in (1, 2):
-            raise ValueError(f"IslandRO mix7168 requires mode in (1=ADD, 2=REPLACE), got {mode}")
+            raise ValueError(
+                f"IslandRO mix7168 requires mode in (1=ADD, 2=REPLACE), got {mode}"
+            )
         self._rank = int(rank)
         self._island = self._rank // _ISLAND_SIZE
         self._lane = self._rank % _ISLAND_SIZE
@@ -759,34 +993,115 @@ class _IslandROMix7168Launch:
     @cute.jit
     def __call__(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, addend: cute.Pointer, pref: cute.Pointer, blocks_t: cute.Pointer,
-        score: cute.Pointer, norm: cute.Pointer, out: cute.Pointer, mix_out: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64,
-        p_s: Int64, br_s: Int64, b_s: Int64, o_s: Int64, m_s: Int64,
-        eps: Float32, oeps: Float32, stream: cuda.CUstream,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        addend: cute.Pointer,
+        pref: cute.Pointer,
+        blocks_t: cute.Pointer,
+        score: cute.Pointer,
+        norm: cute.Pointer,
+        out: cute.Pointer,
+        mix_out: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        p_s: Int64,
+        br_s: Int64,
+        b_s: Int64,
+        o_s: Int64,
+        m_s: Int64,
+        eps: Float32,
+        oeps: Float32,
+        stream: cuda.CUstream,
     ) -> None:
         self.kernel(
-            s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-            inp, addend, pref, blocks_t, score, norm, out, mix_out,
-            ro_off, ro_slot_bytes, p_s, br_s, b_s, o_s, m_s, eps, oeps,
-        ).launch(grid=(self._ab + self._epi_ctas, 1, 1), block=(256, 1, 1), stream=stream)
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            s8,
+            s9,
+            s10,
+            s11,
+            s12,
+            s13,
+            s14,
+            s15,
+            inp,
+            addend,
+            pref,
+            blocks_t,
+            score,
+            norm,
+            out,
+            mix_out,
+            ro_off,
+            ro_slot_bytes,
+            p_s,
+            br_s,
+            b_s,
+            o_s,
+            m_s,
+            eps,
+            oeps,
+        ).launch(
+            grid=(self._ab + self._epi_ctas, 1, 1), block=(256, 1, 1), stream=stream
+        )
 
     @cute.kernel
     def kernel(
         self,
-        s0: cute.Pointer, s1: cute.Pointer, s2: cute.Pointer, s3: cute.Pointer,
-        s4: cute.Pointer, s5: cute.Pointer, s6: cute.Pointer, s7: cute.Pointer,
-        s8: cute.Pointer, s9: cute.Pointer, s10: cute.Pointer, s11: cute.Pointer,
-        s12: cute.Pointer, s13: cute.Pointer, s14: cute.Pointer, s15: cute.Pointer,
-        inp: cute.Pointer, addend: cute.Pointer, pref: cute.Pointer, blocks_t: cute.Pointer,
-        score: cute.Pointer, norm: cute.Pointer, out: cute.Pointer, mix_out: cute.Pointer,
-        ro_off: Int64, ro_slot_bytes: Int64,
-        p_s: Int64, br_s: Int64, b_s: Int64, o_s: Int64, m_s: Int64,
-        eps: Float32, oeps: Float32,
+        s0: cute.Pointer,
+        s1: cute.Pointer,
+        s2: cute.Pointer,
+        s3: cute.Pointer,
+        s4: cute.Pointer,
+        s5: cute.Pointer,
+        s6: cute.Pointer,
+        s7: cute.Pointer,
+        s8: cute.Pointer,
+        s9: cute.Pointer,
+        s10: cute.Pointer,
+        s11: cute.Pointer,
+        s12: cute.Pointer,
+        s13: cute.Pointer,
+        s14: cute.Pointer,
+        s15: cute.Pointer,
+        inp: cute.Pointer,
+        addend: cute.Pointer,
+        pref: cute.Pointer,
+        blocks_t: cute.Pointer,
+        score: cute.Pointer,
+        norm: cute.Pointer,
+        out: cute.Pointer,
+        mix_out: cute.Pointer,
+        ro_off: Int64,
+        ro_slot_bytes: Int64,
+        p_s: Int64,
+        br_s: Int64,
+        b_s: Int64,
+        o_s: Int64,
+        m_s: Int64,
+        eps: Float32,
+        oeps: Float32,
     ) -> None:
         slabs = (s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15)
         tidx = Int32(cute.arch.thread_idx()[0])
@@ -794,7 +1109,9 @@ class _IslandROMix7168Launch:
         self_base = Int64(slabs[self._rank].toint())
         alloc = cutlass.utils.SmemAllocator()
         sh_gen = alloc.allocate_tensor(Uint32, cute.make_layout((1,)), byte_alignment=4)
-        sh_red = alloc.allocate_tensor(Float32, cute.make_layout((32,)), byte_alignment=16)
+        sh_red = alloc.allocate_tensor(
+            Float32, cute.make_layout((32,)), byte_alignment=16
+        )
 
         gen, slot_base = _ro_enter_slot(self_base, ro_off, ro_slot_bytes, sh_gen, tidx)
         qbytes = Int64(self._rows * (7168 // 2))
@@ -802,9 +1119,21 @@ class _IslandROMix7168Launch:
 
         if bidx < Int32(self._ab):
             _island_ro_push_full_to_final(
-                slabs, self_base, inp, addend, slot_base, q_v4, qbytes,
-                bidx, tidx, self._island, self._lane, Int32(self._ab), 256,
-                self._has_addend, True,
+                slabs,
+                self_base,
+                inp,
+                addend,
+                slot_base,
+                q_v4,
+                qbytes,
+                bidx,
+                tidx,
+                self._island,
+                self._lane,
+                Int32(self._ab),
+                256,
+                self._has_addend,
+                True,
             )
         else:
             f_off = slot_base + Int64(8) * qbytes
@@ -819,7 +1148,9 @@ class _IslandROMix7168Launch:
                         pidx = tidx + Int32(seg * self._m_threads)
                         if pidx < Int32(896):
                             for j in cutlass.range_constexpr(8):
-                                sw[seg * 8 + j] = st_t[Int64(pidx) * Int64(8) + Int64(j)]
+                                sw[seg * 8 + j] = st_t[
+                                    Int64(pidx) * Int64(8) + Int64(j)
+                                ]
             norm_w = cute.make_rmem_tensor((self._nwords,), Uint32)
             for k in cutlass.range_constexpr(self._nwords):
                 norm_w[k] = Uint32(0)
@@ -868,21 +1199,27 @@ class _IslandROMix7168Launch:
                                 for seg in cutlass.range_constexpr(self._segs):
                                     pidx = tidx + Int32(seg * self._m_threads)
                                     if pidx < Int32(896):
-                                        bw = ld_global_v4_u32(s_addr + Int64(pidx) * Int64(16))
+                                        bw = ld_global_v4_u32(
+                                            s_addr + Int64(pidx) * Int64(16)
+                                        )
                                         for j in cutlass.range_constexpr(4):
                                             vl, vh = unpack_bf16x2(bw[j])
                                             rb[seg * 8 + j * 2] = vl
                                             rb[seg * 8 + j * 2 + 1] = vh
                             ss_l = _pair_tree_dot_fma_f32(rb, rb, self._nelem)
                             sd_l = _pair_tree_dot_fma_f32(rb, sw, self._nelem)
-                            ss, sd = _triton_bfly_reduce2_warps(ss_l, sd_l, sh_red, tidx, self._warps)
+                            ss, sd = _triton_bfly_reduce2_warps(
+                                ss_l, sd_l, sh_red, tidx, self._warps
+                            )
                             sc_v = _triton_rsqrt_7168(ss, eps)
                             t_scores.append(_mul_rn_f32(sd, sc_v))
 
                         tile_max = _tree_max_f32(t_scores)
                         peak = _max_f32(maximum, tile_max)
                         rescale = _triton_exp_f32(_sub_rn_f32(maximum, peak))
-                        exps = [_triton_exp_f32(_sub_rn_f32(sv, peak)) for sv in t_scores]
+                        exps = [
+                            _triton_exp_f32(_sub_rn_f32(sv, peak)) for sv in t_scores
+                        ]
                         total = _fma_rn_f32(total, rescale, _even_odd_sum_f32(exps))
                         if tidx < Int32(self._m_threads):
                             for seg in cutlass.range_constexpr(self._segs):
@@ -895,17 +1232,23 @@ class _IslandROMix7168Launch:
                                     for kk in cutlass.range_constexpr(self._tile):
                                         src_id = t * self._tile + kk
                                         s_addr = b_base + Int64(src_id) * b_s * Int64(2)
-                                        bw = ld_global_v4_u32(s_addr + Int64(pidx) * Int64(16))
+                                        bw = ld_global_v4_u32(
+                                            s_addr + Int64(pidx) * Int64(16)
+                                        )
                                         for j in cutlass.range_constexpr(4):
                                             vl, vh = unpack_bf16x2(bw[j])
                                             raw_v[kk][j * 2] = vl
                                             raw_v[kk][j * 2 + 1] = vh
                                     for j in cutlass.range_constexpr(8):
                                         p01 = _fma_rn_f32(
-                                            exps[0], raw_v[0][j], _mul_rn_f32(exps[1], raw_v[1][j])
+                                            exps[0],
+                                            raw_v[0][j],
+                                            _mul_rn_f32(exps[1], raw_v[1][j]),
                                         )
                                         p23 = _fma_rn_f32(
-                                            exps[2], raw_v[2][j], _mul_rn_f32(exps[3], raw_v[3][j])
+                                            exps[2],
+                                            raw_v[2][j],
+                                            _mul_rn_f32(exps[3], raw_v[3][j]),
                                         )
                                         s_tile = _add_rn_f32(p01, p23)
                                         acc[seg * 8 + j] = _fma_rn_f32(
@@ -924,14 +1267,18 @@ class _IslandROMix7168Launch:
                                 for seg in cutlass.range_constexpr(self._segs):
                                     pidx = tidx + Int32(seg * self._m_threads)
                                     if pidx < Int32(896):
-                                        bw = ld_global_v4_u32(s_addr + Int64(pidx) * Int64(16))
+                                        bw = ld_global_v4_u32(
+                                            s_addr + Int64(pidx) * Int64(16)
+                                        )
                                         for j in cutlass.range_constexpr(4):
                                             vl, vh = unpack_bf16x2(bw[j])
                                             rb[seg * 8 + j * 2] = vl
                                             rb[seg * 8 + j * 2 + 1] = vh
                             ss_l = _pair_tree_dot_fma_f32(rb, rb, self._nelem)
                             sd_l = _pair_tree_dot_fma_f32(rb, sw, self._nelem)
-                            ss, sd = _triton_bfly_reduce2_warps(ss_l, sd_l, sh_red, tidx, self._warps)
+                            ss, sd = _triton_bfly_reduce2_warps(
+                                ss_l, sd_l, sh_red, tidx, self._warps
+                            )
                             sc_v = _triton_rsqrt_7168(ss, eps)
                             last_scores_t[kk] = _mul_rn_f32(sd, sc_v)
                             last_sd_t[kk] = sd
@@ -957,7 +1304,9 @@ class _IslandROMix7168Launch:
                     for seg in cutlass.range_constexpr(self._segs):
                         pidx = tidx + Int32(seg * self._m_threads)
                         if pidx < Int32(896):
-                            dw = _wait_v4_nonzero_and_zero(d_addr + Int64(pidx) * Int64(16))
+                            dw = _wait_v4_nonzero_and_zero(
+                                d_addr + Int64(pidx) * Int64(16)
+                            )
                             if cutlass.const_expr(self._mode == 2):
                                 pk = dw
                             else:
@@ -972,14 +1321,20 @@ class _IslandROMix7168Launch:
                                     )
                             st_global_v4_u32(
                                 p_addr + Int64(pidx) * Int64(16),
-                                pk[0], pk[1], pk[2], pk[3],
+                                pk[0],
+                                pk[1],
+                                pk[2],
+                                pk[3],
                             )
                             if cutlass.const_expr(self._write >= 0):
                                 st_global_v4_u32(
                                     b_base
                                     + Int64(self._write) * b_s * Int64(2)
                                     + Int64(pidx) * Int64(16),
-                                    pk[0], pk[1], pk[2], pk[3],
+                                    pk[0],
+                                    pk[1],
+                                    pk[2],
+                                    pk[3],
                                 )
                             for j in cutlass.range_constexpr(4):
                                 ul, uh = unpack_bf16x2(pk[j])
@@ -1008,7 +1363,10 @@ class _IslandROMix7168Launch:
                                         )
                                     st_global_v4_u32(
                                         m_addr + Int64(pidx) * Int64(16),
-                                        pk[0], pk[1], pk[2], pk[3],
+                                        pk[0],
+                                        pk[1],
+                                        pk[2],
+                                        pk[3],
                                     )
                 else:
                     ss_c_l = _pair_tree_dot_fma_f32(cur_f, cur_f, self._nelem)
@@ -1033,13 +1391,21 @@ class _IslandROMix7168Launch:
                     for kk in cutlass.range_constexpr(self._tile):
                         src_id = last_tile * self._tile + kk
                         if cutlass.const_expr(src_id > self._sources):
-                            exps.append(_triton_exp_f32(_sub_rn_f32(Float32(-float("inf")), peak)))
+                            exps.append(
+                                _triton_exp_f32(
+                                    _sub_rn_f32(Float32(-float("inf")), peak)
+                                )
+                            )
                         elif cutlass.const_expr(use_fma_score):
                             exps.append(
-                                _triton_exp_f32(_fma_rn_f32(last_sd_t[kk], last_sc_t[kk], neg_peak))
+                                _triton_exp_f32(
+                                    _fma_rn_f32(last_sd_t[kk], last_sc_t[kk], neg_peak)
+                                )
                             )
                         else:
-                            exps.append(_triton_exp_f32(_sub_rn_f32(last_scores_t[kk], peak)))
+                            exps.append(
+                                _triton_exp_f32(_sub_rn_f32(last_scores_t[kk], peak))
+                            )
                     total = _fma_rn_f32(total, rescale, _even_odd_sum_f32(exps))
 
                     if tidx < Int32(self._m_threads):
@@ -1060,7 +1426,9 @@ class _IslandROMix7168Launch:
                                             raw_v[kk][j] = cur_f[seg * 8 + j]
                                     else:
                                         s_addr = b_base + Int64(src_id) * b_s * Int64(2)
-                                        bw = ld_global_v4_u32(s_addr + Int64(pidx) * Int64(16))
+                                        bw = ld_global_v4_u32(
+                                            s_addr + Int64(pidx) * Int64(16)
+                                        )
                                         for j in cutlass.range_constexpr(4):
                                             vl, vh = unpack_bf16x2(bw[j])
                                             raw_v[kk][j * 2] = vl
@@ -1088,7 +1456,9 @@ class _IslandROMix7168Launch:
                                                 _mul_rn_f32(exps[3], raw_v[3][jj]),
                                             )
                                             s_tile = _add_rn_f32(p01, p23)
-                                        a_v = _fma_rn_f32(acc[seg * 8 + jj], rescale, s_tile)
+                                        a_v = _fma_rn_f32(
+                                            acc[seg * 8 + jj], rescale, s_tile
+                                        )
                                         s_pair.append(_div_full_f32(a_v, total))
                                     p = pack_f32x2_to_bf16x2(s_pair[0], s_pair[1])
                                     pk.append(p)
@@ -1098,7 +1468,10 @@ class _IslandROMix7168Launch:
                                 if cutlass.const_expr(self._aux):
                                     st_global_v4_u32(
                                         m_addr + Int64(pidx) * Int64(16),
-                                        pk[0], pk[1], pk[2], pk[3],
+                                        pk[0],
+                                        pk[1],
+                                        pk[2],
+                                        pk[3],
                                     )
 
                 tot_m = _triton_bfly_reduce1_warps(
@@ -1127,7 +1500,10 @@ class _IslandROMix7168Launch:
                                 )
                             st_global_v4_u32(
                                 o_addr + Int64(pidx) * Int64(16),
-                                ow[0], ow[1], ow[2], ow[3],
+                                ow[0],
+                                ow[1],
+                                ow[2],
+                                ow[3],
                             )
                 if cutlass.const_expr(self._rows > self._epi_ctas):
                     cute.arch.barrier()
@@ -1160,7 +1536,9 @@ def _resolve_island_ro_grid(
     if sm_budget is not None:
         budget = int(sm_budget)
         if budget < 2:
-            raise ValueError(f"IslandRO fused kernel requires sm_budget >= 2, got {budget}")
+            raise ValueError(
+                f"IslandRO fused kernel requires sm_budget >= 2, got {budget}"
+            )
         if ab + epi_ctas > budget:
             if active_blocks is None:
                 ab = min(ab, max(1, min(16, budget // 2)))
@@ -1182,7 +1560,13 @@ def get_island_ro_allreduce_launcher(
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-            bf_ph, bf_ph, 1, 1, 1, 1, 1,
+            bf_ph,
+            bf_ph,
+            1,
+            1,
+            1,
+            1,
+            1,
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "comm.pcie.island_ro_allreduce.bf16",
@@ -1205,7 +1589,9 @@ def get_island_ro_allreduce_launcher(
     ):
         elems_i = int(num_elems)
         if elems_i <= 0 or elems_i % 32 != 0:
-            raise ValueError(f"PCIe island_ro_allreduce requires num_elems % 32 == 0, got {elems_i}")
+            raise ValueError(
+                f"PCIe island_ro_allreduce requires num_elems % 32 == 0, got {elems_i}"
+            )
         if (int(inp_addr) | int(out_addr)) % 16 != 0:
             raise ValueError(
                 "PCIe island_ro_allreduce requires 16-byte aligned input and output pointers"
@@ -1217,17 +1603,37 @@ def get_island_ro_allreduce_launcher(
             )
         ab_i = default_ab if active_blocks is None else int(active_blocks)
         if ab_i <= 0:
-            raise ValueError(f"PCIe island_ro_allreduce requires active_blocks > 0, got {ab_i}")
+            raise ValueError(
+                f"PCIe island_ro_allreduce requires active_blocks > 0, got {ab_i}"
+            )
         launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
         require_min_compute_sms(
-            ab_i, device=int(device_index), stream=launch_stream, owner="PCIe island_ro_allreduce"
+            ab_i,
+            device=int(device_index),
+            stream=launch_stream,
+            owner="PCIe island_ro_allreduce",
         )
         q_v4 = qbytes // 16
         raw(
             *_slab_ptrs_arg(slab_addresses),
-            make_ptr(cutlass.BFloat16, int(inp_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(out_addr), cute.AddressSpace.gmem, assumed_align=16),
-            int(ro_off), int(ro_slot_bytes), int(q_v4), int(qbytes), ab_i, launch_stream,
+            make_ptr(
+                cutlass.BFloat16,
+                int(inp_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(out_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            int(ro_off),
+            int(ro_slot_bytes),
+            int(q_v4),
+            int(qbytes),
+            ab_i,
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -1254,7 +1660,13 @@ def get_island_ro_norm3584_launcher(
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-            bf_ph, bf_ph, bf_ph, i32_ph, 1, 1, Float32(1e-6),
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            i32_ph,
+            1,
+            1,
+            Float32(1e-6),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "comm.pcie.island_ro_norm3584.bf16",
@@ -1264,18 +1676,51 @@ def get_island_ro_norm3584_launcher(
             ),
         )
 
-    def run(slab_addresses, inp_addr, weight_addr, out_addr, begin_addr, ro_off, ro_slot_bytes, eps, stream=None):
+    def run(
+        slab_addresses,
+        inp_addr,
+        weight_addr,
+        out_addr,
+        begin_addr,
+        ro_off,
+        ro_slot_bytes,
+        eps,
+        stream=None,
+    ):
         launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
         require_min_compute_sms(
-            int(ab + epi_ctas), device=int(device_index), stream=launch_stream, owner="PCIe island_ro_norm3584"
+            int(ab + epi_ctas),
+            device=int(device_index),
+            stream=launch_stream,
+            owner="PCIe island_ro_norm3584",
         )
         raw(
             *_slab_ptrs_arg(slab_addresses),
-            make_ptr(cutlass.BFloat16, int(inp_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(weight_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(out_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.Int32, int(begin_addr), cute.AddressSpace.gmem, assumed_align=4),
-            int(ro_off), int(ro_slot_bytes), Float32(float(eps)), launch_stream,
+            make_ptr(
+                cutlass.BFloat16,
+                int(inp_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(weight_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(out_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.Int32, int(begin_addr), cute.AddressSpace.gmem, assumed_align=4
+            ),
+            int(ro_off),
+            int(ro_slot_bytes),
+            Float32(float(eps)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -1301,7 +1746,17 @@ def get_island_ro_resnorm7168_launcher(
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-            bf_ph, bf_ph, bf_ph, bf_ph, bf_ph, 1, 1, 1, 1, 1, Float32(1e-6),
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            1,
+            1,
+            1,
+            1,
+            1,
+            Float32(1e-6),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "comm.pcie.island_ro_resnorm7168.bf16",
@@ -1312,23 +1767,66 @@ def get_island_ro_resnorm7168_launcher(
         )
 
     def run(
-        slab_addresses, inp_addr, res_addr, weight_addr, rout_addr, nout_addr,
-        ro_off, ro_slot_bytes, res_stride, res_out_stride, norm_out_stride, eps, stream=None,
+        slab_addresses,
+        inp_addr,
+        res_addr,
+        weight_addr,
+        rout_addr,
+        nout_addr,
+        ro_off,
+        ro_slot_bytes,
+        res_stride,
+        res_out_stride,
+        norm_out_stride,
+        eps,
+        stream=None,
     ):
         launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
         require_min_compute_sms(
-            int(ab + epi_ctas), device=int(device_index), stream=launch_stream, owner="PCIe island_ro_resnorm7168"
+            int(ab + epi_ctas),
+            device=int(device_index),
+            stream=launch_stream,
+            owner="PCIe island_ro_resnorm7168",
         )
         raw(
             *_slab_ptrs_arg(slab_addresses),
-            make_ptr(cutlass.BFloat16, int(inp_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(res_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(weight_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(rout_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(nout_addr), cute.AddressSpace.gmem, assumed_align=16),
-            int(ro_off), int(ro_slot_bytes),
-            int(res_stride), int(res_out_stride), int(norm_out_stride),
-            Float32(float(eps)), launch_stream,
+            make_ptr(
+                cutlass.BFloat16,
+                int(inp_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(res_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(weight_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(rout_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(nout_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            int(ro_off),
+            int(ro_slot_bytes),
+            int(res_stride),
+            int(res_out_stride),
+            int(norm_out_stride),
+            Float32(float(eps)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)
@@ -1362,39 +1860,137 @@ def get_island_ro_mix7168_launcher(
         raw = b12x_compile(
             launch,
             *(slab_ph for _ in range(_MAX_WORLD_SIZE)),
-            bf_ph, bf_ph, bf_ph, bf_ph, f32_ph, bf_ph, bf_ph, bf_ph,
-            1, 1, 1, 1, 1, 1, 1, Float32(1e-6), Float32(1e-6),
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            f32_ph,
+            bf_ph,
+            bf_ph,
+            bf_ph,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            Float32(1e-6),
+            Float32(1e-6),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
                 "comm.pcie.island_ro_mix7168.bf16",
                 3,
-                (int(rank), int(rows), int(ab), int(epi_ctas), int(sources), int(write), int(mode), bool(aux), bool(has_addend)),
-                labels=("rank", "rows", "active_blocks", "epi_ctas", "sources", "write", "mode", "aux", "has_addend"),
+                (
+                    int(rank),
+                    int(rows),
+                    int(ab),
+                    int(epi_ctas),
+                    int(sources),
+                    int(write),
+                    int(mode),
+                    bool(aux),
+                    bool(has_addend),
+                ),
+                labels=(
+                    "rank",
+                    "rows",
+                    "active_blocks",
+                    "epi_ctas",
+                    "sources",
+                    "write",
+                    "mode",
+                    "aux",
+                    "has_addend",
+                ),
             ),
         )
 
     def run(
-        slab_addresses, inp_addr, add_addr, pref_addr, blocks_addr, score_addr, norm_addr,
-        out_addr, mix_addr, ro_off, ro_slot_bytes,
-        p_s, br_s, b_s, o_s, m_s, eps, output_eps, stream=None,
+        slab_addresses,
+        inp_addr,
+        add_addr,
+        pref_addr,
+        blocks_addr,
+        score_addr,
+        norm_addr,
+        out_addr,
+        mix_addr,
+        ro_off,
+        ro_slot_bytes,
+        p_s,
+        br_s,
+        b_s,
+        o_s,
+        m_s,
+        eps,
+        output_eps,
+        stream=None,
     ):
         launch_stream = cuda_stream_from_int_or_current(cuda_stream_to_int(stream))
         require_min_compute_sms(
-            int(ab + epi_ctas), device=int(device_index), stream=launch_stream, owner="PCIe island_ro_mix7168"
+            int(ab + epi_ctas),
+            device=int(device_index),
+            stream=launch_stream,
+            owner="PCIe island_ro_mix7168",
         )
         raw(
             *_slab_ptrs_arg(slab_addresses),
-            make_ptr(cutlass.BFloat16, int(inp_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(add_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(pref_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(blocks_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(Float32, int(score_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(norm_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(out_addr), cute.AddressSpace.gmem, assumed_align=16),
-            make_ptr(cutlass.BFloat16, int(mix_addr), cute.AddressSpace.gmem, assumed_align=16),
-            int(ro_off), int(ro_slot_bytes),
-            int(p_s), int(br_s), int(b_s), int(o_s), int(m_s),
-            Float32(float(eps)), Float32(float(output_eps)), launch_stream,
+            make_ptr(
+                cutlass.BFloat16,
+                int(inp_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(add_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(pref_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(blocks_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                Float32, int(score_addr), cute.AddressSpace.gmem, assumed_align=16
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(norm_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(out_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            make_ptr(
+                cutlass.BFloat16,
+                int(mix_addr),
+                cute.AddressSpace.gmem,
+                assumed_align=16,
+            ),
+            int(ro_off),
+            int(ro_slot_bytes),
+            int(p_s),
+            int(br_s),
+            int(b_s),
+            int(o_s),
+            int(m_s),
+            Float32(float(eps)),
+            Float32(float(output_eps)),
+            launch_stream,
         )
 
     return attach_programs(run, raw)

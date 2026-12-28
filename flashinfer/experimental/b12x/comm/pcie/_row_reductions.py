@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from b12x._lib.utils.device import get_visible_sm_count
+import torch
+
+from b12x._lib.utils.device import (
+    active_sm_count_limit,
+    cuda_stream_to_int,
+    get_visible_sm_count,
+)
+
+_TORCH_CURRENT_STREAM = torch.cuda.current_stream
 
 from ._island_ro_cute import (
     get_island_ro_mix7168_launcher,
@@ -45,6 +53,23 @@ def supports_island_fused_rows(
     return rows_i <= blocks_i <= ISLAND_WIDE_MAX_BLOCKS
 
 
+def _resolve_raw_stream(device_index: int, stream) -> int:
+    """Resolve the raw CUDA stream handle matching ``device._active_green_ctx_sm_count``."""
+    raw_stream = cuda_stream_to_int(stream)
+    if raw_stream is not None:
+        return int(raw_stream)
+    try:
+        if torch.cuda.current_stream is not _TORCH_CURRENT_STREAM:
+            return int(torch.cuda.current_stream(int(device_index)).cuda_stream)
+        if torch.cuda.is_initialized():
+            if hasattr(torch._C, "_cuda_getCurrentRawStream"):
+                return int(torch._C._cuda_getCurrentRawStream(int(device_index)))
+            return int(torch.cuda.current_stream(int(device_index)).cuda_stream)
+    except Exception:
+        return 0
+    return 0
+
+
 def _use_island_ro_fused(
     owner,
     device_index: int,
@@ -66,29 +91,21 @@ def _use_island_ro_fused(
         or int(getattr(owner, "ro_slot_bytes", 0)) <= 0
     ):
         return None
-    if stream is None and hasattr(owner, "default_sm_budget"):
+    dev_i = int(device_index)
+    limit = active_sm_count_limit(dev_i)
+    raw_stream = _resolve_raw_stream(dev_i, stream)
+    if raw_stream == 0 and limit is None and hasattr(owner, "default_sm_budget"):
         sm_budget = min(int(owner.blocks), int(owner.default_sm_budget))
     else:
-        stream_key = (
-            0 if stream is None else int(getattr(stream, "cuda_stream", stream))
+        # Non-default stream (explicit or active green-context current_stream)
+        # or process-wide active_sm_count_limit: query live visible SM count
+        # rather than caching recycled raw stream handles or stale defaults.
+        sm_budget = min(
+            int(owner.blocks),
+            int(get_visible_sm_count(dev_i, stream=stream)),
         )
-        cache = getattr(owner, "_ro_sm_budget_cache", None)
-        cache_key = (int(device_index), stream_key)
-        if cache is not None and cache_key in cache:
-            sm_budget = min(int(owner.blocks), int(cache[cache_key]))
-        else:
-            sm_budget = min(
-                int(owner.blocks),
-                int(get_visible_sm_count(device_index, stream=stream)),
-            )
-            if cache is None:
-                cache = {}
-                try:
-                    owner._ro_sm_budget_cache = cache
-                except (AttributeError, TypeError):
-                    cache = None
-            if cache is not None:
-                cache[cache_key] = sm_budget
+        if limit is not None:
+            sm_budget = min(sm_budget, int(limit))
     return sm_budget if sm_budget >= 2 else None
 
 

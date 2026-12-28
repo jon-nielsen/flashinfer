@@ -1159,12 +1159,16 @@ def get_reduce_scatter_programs(rank, threads, device_index, transport="sm_local
             ws_offset=None,
             ws_slot_bytes=None,
         ):
+            if timing_calls:
+                raise ValueError("ws_ro reduce_scatter has no CTA timing records")
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = (int(elements) * 2) // 16
             if ws_offset is None or ws_slot_bytes is None:
                 ws_off, ws_slot = ws_region_from_final(final_offset, quarter_capacity)
             else:
                 ws_off, ws_slot = int(ws_offset), int(ws_slot_bytes)
+            # Collective invariant: all 16 ranks must provide uniformly aligned
+            # operands and geometry so every rank selects either ws_ro or sm_local.
             if (
                 int(elements) > 0
                 and int(elements) % 128 == 0
@@ -1524,12 +1528,16 @@ def get_all_gather_programs(rank, threads, device_index, transport="sm_local"):
             ws_offset=None,
             ws_slot_bytes=None,
         ):
+            if timing_calls:
+                raise ValueError("ws_ro all_gather has no CTA timing records")
             ab = min(int(blocks), 32) if active_blocks is None else int(active_blocks)
             sbytes = int(elements) * 2
             if ws_offset is None or ws_slot_bytes is None:
                 ws_off, ws_slot = ws_region_from_final(final_offset, quarter_capacity)
             else:
                 ws_off, ws_slot = int(ws_offset), int(ws_slot_bytes)
+            # Collective invariant: all 16 ranks must provide uniformly aligned
+            # operands and geometry so every rank selects either ws_ro or sm_local.
             if (
                 int(elements) > 0
                 and sbytes % 16 == 0
@@ -1968,6 +1976,8 @@ def get_row_to_col_all_to_all_programs(
             )
         c_words = c_elems // 2
         total_bytes = st * 16 * c_words * 4
+        # Collective invariant: all 16 ranks must provide uniformly aligned
+        # operands so every rank enters either _A2A4x4Bulk or pack_local + CE DMA.
         if (
             a2a_bulk_kernel is not None
             and c_words % 4 == 0

@@ -201,9 +201,7 @@ class GatherRouterTopK(_DCPA2ABase):
         sw_peers = self._sw_peers
         if tid == Int32(0):
             cnt_ptr = (
-                signals[self._rank]
-                + Int64(row) * Int64(_MAX_RANKS)
-                + Int64(self._rank)
+                signals[self._rank] + Int64(row) * Int64(_MAX_RANKS) + Int64(self._rank)
             )
             raw_cnt = Uint32(cute.arch.load(cnt_ptr, Uint32)) + Uint32(1)
             if raw_cnt == Uint32(0x5A3C0000):
@@ -241,7 +239,8 @@ class GatherRouterTopK(_DCPA2ABase):
                 )
                 if cutlass.const_expr(self._write_logits):
                     st_global_v4_u32(
-                        (out_second + (out_row * second_packs + wlane) * 4).toint(), *vals
+                        (out_second + (out_row * second_packs + wlane) * 4).toint(),
+                        *vals,
                     )
                 base = Int32(self._rank * 56) + Int32(wlane * 4)
                 logits_smem[base + 0] = _u32_to_f32(vals[0])
@@ -263,7 +262,11 @@ class GatherRouterTopK(_DCPA2ABase):
                     )
                     _ll22_publish_v4(
                         (dst_base + Int64(wlane) * 8).toint(),
-                        vals[0], vals[1], vals[2], vals[3], tag,
+                        vals[0],
+                        vals[1],
+                        vals[2],
+                        vals[3],
+                        tag,
                     )
                 if wlane < second_packs:
                     vals = ld_global_v4_u32(
@@ -271,7 +274,11 @@ class GatherRouterTopK(_DCPA2ABase):
                     )
                     _ll22_publish_v4(
                         (dst_base + Int64(first_packs + wlane) * 8).toint(),
-                        vals[0], vals[1], vals[2], vals[3], tag,
+                        vals[0],
+                        vals[1],
+                        vals[2],
+                        vals[3],
+                        tag,
                     )
             if warp == Int32(pi + 4):
                 peer = sw_peers[pi]
@@ -286,7 +293,11 @@ class GatherRouterTopK(_DCPA2ABase):
                     )
                     _ll22_publish_v4(
                         (dst_base + Int64(wlane) * 8).toint(),
-                        vals[0], vals[1], vals[2], vals[3], tag,
+                        vals[0],
+                        vals[1],
+                        vals[2],
+                        vals[3],
+                        tag,
                     )
                 if wlane < second_packs:
                     vals = ld_global_v4_u32(
@@ -294,7 +305,11 @@ class GatherRouterTopK(_DCPA2ABase):
                     )
                     _ll22_publish_v4(
                         (dst_base + Int64(first_packs + wlane) * 8).toint(),
-                        vals[0], vals[1], vals[2], vals[3], tag,
+                        vals[0],
+                        vals[1],
+                        vals[2],
+                        vals[3],
+                        tag,
                     )
 
         # Warps 7..9: poll each cross-island shard -> unpack + immediately forward to 3 sw_peers!
@@ -316,11 +331,18 @@ class GatherRouterTopK(_DCPA2ABase):
                         )
                         _ll22_publish_v4(
                             (dst_base + Int64(wlane) * 8).toint(),
-                            v0, v1, v2, v3, tag,
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                            tag,
                         )
                     st_global_v4_u32(
                         (out_first + (out_row * first_packs + wlane) * 4).toint(),
-                        v0, v1, v2, v3,
+                        v0,
+                        v1,
+                        v2,
+                        v3,
                     )
                 if wlane < second_packs:
                     v0, v1, v2, v3 = _ll22_wait_v4(
@@ -335,12 +357,19 @@ class GatherRouterTopK(_DCPA2ABase):
                         )
                         _ll22_publish_v4(
                             (dst_base + Int64(first_packs + wlane) * 8).toint(),
-                            v0, v1, v2, v3, tag,
+                            v0,
+                            v1,
+                            v2,
+                            v3,
+                            tag,
                         )
                     if cutlass.const_expr(self._write_logits):
                         st_global_v4_u32(
                             (out_second + (out_row * second_packs + wlane) * 4).toint(),
-                            v0, v1, v2, v3,
+                            v0,
+                            v1,
+                            v2,
+                            v3,
                         )
                     base = Int32(sr * 56) + Int32(wlane * 4)
                     logits_smem[base + 0] = _u32_to_f32(v0)
@@ -361,7 +390,10 @@ class GatherRouterTopK(_DCPA2ABase):
                     )
                     st_global_v4_u32(
                         (out_first + (out_row * first_packs + wlane) * 4).toint(),
-                        v0, v1, v2, v3,
+                        v0,
+                        v1,
+                        v2,
+                        v3,
                     )
                 if wlane < second_packs:
                     v0, v1, v2, v3 = _ll22_wait_v4(
@@ -370,7 +402,10 @@ class GatherRouterTopK(_DCPA2ABase):
                     if cutlass.const_expr(self._write_logits):
                         st_global_v4_u32(
                             (out_second + (out_row * second_packs + wlane) * 4).toint(),
-                            v0, v1, v2, v3,
+                            v0,
+                            v1,
+                            v2,
+                            v3,
                         )
                     base = Int32(peer * 56) + Int32(wlane * 4)
                     logits_smem[base + 0] = _u32_to_f32(v0)

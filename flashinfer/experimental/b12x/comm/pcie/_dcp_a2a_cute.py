@@ -3575,7 +3575,9 @@ def _get_compiled_all_gather_heads(
             f"got {world_size}"
         )
     if resolved_twohop and resolved_pull:
-        raise ValueError("2-hop all_gather_heads cannot be combined with gather_pull=True")
+        raise ValueError(
+            "2-hop all_gather_heads cannot be combined with gather_pull=True"
+        )
     launch._gather_pull = resolved_pull
     launch._pull_min_packs = (resolved_min_bytes + 15) // 16
     launch._gather_twohop = resolved_twohop

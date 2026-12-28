@@ -2836,7 +2836,9 @@ def test_pack_bf12_csr_weight_explicit_exp_lut_unique_and_duplicate_cpu() -> Non
         pack_bf12_csr_weight(weight, exp_lut=(127, 0))
 
 
-def test_cuda_pack_bf12_csr_weight_explicit_exp_lut_unique_and_duplicate_parity() -> None:
+def test_cuda_pack_bf12_csr_weight_explicit_exp_lut_unique_and_duplicate_parity() -> (
+    None
+):
     """Verify CPU/CUDA bit-exact packing and SM120 GEMV parity for unique & duplicate exp_lut."""
     device = require_b12x()
     n, k = 32, 256
@@ -2853,9 +2855,9 @@ def test_cuda_pack_bf12_csr_weight_explicit_exp_lut_unique_and_duplicate_parity(
     w_cpu = u16.view(torch.bfloat16).contiguous()
     w_gpu = w_cpu.to(device)
 
-    x = (
-        torch.randn((4, k), device=device, dtype=torch.float32) * 0.5
-    ).to(torch.bfloat16)
+    x = (torch.randn((4, k), device=device, dtype=torch.float32) * 0.5).to(
+        torch.bfloat16
+    )
     ref = torch.mm(x.float(), w_gpu.float().T)
 
     luts = (

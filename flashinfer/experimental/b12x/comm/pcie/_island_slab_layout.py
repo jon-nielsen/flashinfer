@@ -50,7 +50,7 @@ def align_up(value: int, alignment: int = ISLAND_SLAB_ALIGNMENT) -> int:
     return (int(value) + alignment - 1) // alignment * alignment
 
 
-def island_env_flag(name: str, *, default: bool = True) -> bool:
+def island_env_flag(name: str, *, default: bool = False) -> bool:
     """Resolve an island collective boolean env flag with unified polarity."""
     raw = os.getenv(name)
     if raw is None:
