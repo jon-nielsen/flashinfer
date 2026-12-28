@@ -344,8 +344,6 @@ class _ValidatedCSREntry:
     owner_wrefs: tuple[weakref.ref, weakref.ref, weakref.ref]
     owner_storage_ptrs: tuple[int, int, int]
     owner_min_nbytes: tuple[int, int, int]
-    orig_wrefs: tuple[weakref.ref, weakref.ref, weakref.ref]
-    orig_versions: tuple[int, int, int]
     seen_tensors: tuple[
         dict[int, tuple[weakref.ref, int]],
         dict[int, tuple[weakref.ref, int]],
@@ -884,6 +882,19 @@ def _track_seen_csr_tensor(
         seen_map[tid] = (wref, version)
 
 
+def _entry_owners_valid(entry: _ValidatedCSREntry) -> bool:
+    for idx, wref in enumerate(entry.owner_wrefs):
+        owner = wref()
+        if owner is None:
+            return False
+        if entry.allow_unseen_aliases and (
+            int(owner.data_ptr()) != entry.owner_storage_ptrs[idx]
+            or int(owner.nbytes()) < entry.owner_min_nbytes[idx]
+        ):
+            return False
+    return True
+
+
 def _is_csr_cached_valid(
     packed_dense: torch.Tensor,
     csr_row_ptr: torch.Tensor,
@@ -899,25 +910,12 @@ def _is_csr_cached_valid(
         entry = _VALIDATED_CSR_CACHE.get(key)
         if entry is None:
             return False
-        for idx, wref in enumerate(entry.owner_wrefs):
-            owner = wref()
-            if owner is None:
-                _remove_cached_csr_entry_locked(key, expected_token=entry.token)
-                return False
-            if entry.allow_unseen_aliases and (
-                int(owner.data_ptr()) != entry.owner_storage_ptrs[idx]
-                or int(owner.nbytes()) < entry.owner_min_nbytes[idx]
-            ):
-                _remove_cached_csr_entry_locked(key, expected_token=entry.token)
-                return False
+        if not _entry_owners_valid(entry):
+            _remove_cached_csr_entry_locked(key, expected_token=entry.token)
+            return False
         tensors = (packed_dense, csr_row_ptr, csr_col_val)
         to_track: list[tuple[int, torch.Tensor]] = []
         for idx, inc in enumerate(tensors):
-            orig_t = entry.orig_wrefs[idx]()
-            orig_ver = entry.orig_versions[idx]
-            if orig_t is not None and int(orig_t._version) != orig_ver:
-                _remove_cached_csr_entry_locked(key, expected_token=entry.token)
-                return False
             seen_map = entry.seen_tensors[idx]
             inc_seen = False
             inc_ver = int(inc._version)
@@ -962,13 +960,52 @@ def _record_validated_csr(
     if keys is None:
         return
     key, ptr_key = keys
+    tensors = (packed_dense, csr_row_ptr, csr_col_val)
+
+    # Preserve any live certificate already registered for this storage key by
+    # merging newly validated alias tensors into its seen_tensors maps and
+    # refreshing still-live tracked versions to match the just-verified bytes.
+    with _VALIDATED_CSR_LOCK:
+        existing = _VALIDATED_CSR_CACHE.get(key)
+        if existing is not None and not _entry_owners_valid(existing):
+            _remove_cached_csr_entry_locked(key, expected_token=existing.token)
+            existing = None
+    if existing is not None:
+        candidate_refs = tuple(
+            _make_seen_wref(existing.seen_tensors[idx], t)
+            for idx, t in enumerate(tensors)
+        )
+        with _VALIDATED_CSR_LOCK:
+            if _VALIDATED_CSR_CACHE.get(key) is existing and _entry_owners_valid(
+                existing
+            ):
+                for idx, (t, (tid, wref)) in enumerate(
+                    zip(tensors, candidate_refs, strict=True)
+                ):
+                    smap = existing.seen_tensors[idx]
+                    t_tracked = False
+                    for existing_tid, (twref, _rec_ver) in tuple(smap.items()):
+                        tracked = twref()
+                        if tracked is None:
+                            cur = smap.get(existing_tid)
+                            if cur is not None and cur[0] is twref:
+                                del smap[existing_tid]
+                            continue
+                        smap[existing_tid] = (twref, int(tracked._version))
+                        if tracked is t:
+                            t_tracked = True
+                    if not t_tracked:
+                        smap[tid] = (wref, int(t._version))
+                return
+            if _VALIDATED_CSR_CACHE.get(key) is existing:
+                _remove_cached_csr_entry_locked(key, expected_token=existing.token)
+
     token = object()
 
     def _evict(_ref, k_evict=key, tok=token):
         with _VALIDATED_CSR_LOCK:
             _remove_cached_csr_entry_locked(k_evict, expected_token=tok)
 
-    tensors = (packed_dense, csr_row_ptr, csr_col_val)
     storages = (
         packed_dense.untyped_storage(),
         csr_row_ptr.untyped_storage(),
@@ -1006,16 +1043,6 @@ def _record_validated_csr(
         owner_min_nbytes = (0, 0, 0)
         allow_unseen_aliases = False
 
-    orig_versions = (
-        int(packed_dense._version),
-        int(csr_row_ptr._version),
-        int(csr_col_val._version),
-    )
-    orig_wrefs = (
-        weakref.ref(packed_dense),
-        weakref.ref(csr_row_ptr),
-        weakref.ref(csr_col_val),
-    )
     seen_tensors: tuple[
         dict[int, tuple[weakref.ref, int]],
         dict[int, tuple[weakref.ref, int]],
@@ -1024,7 +1051,7 @@ def _record_validated_csr(
     for idx, t in enumerate(tensors):
         smap = seen_tensors[idx]
         tid, wref = _make_seen_wref(smap, t)
-        smap[tid] = (wref, orig_versions[idx])
+        smap[tid] = (wref, int(t._version))
 
     entry = _ValidatedCSREntry(
         token=token,
@@ -1033,8 +1060,6 @@ def _record_validated_csr(
         owner_wrefs=owner_wrefs,
         owner_storage_ptrs=owner_storage_ptrs,
         owner_min_nbytes=owner_min_nbytes,
-        orig_wrefs=orig_wrefs,
-        orig_versions=orig_versions,
         seen_tensors=seen_tensors,
     )
     with _VALIDATED_CSR_LOCK:
@@ -1203,29 +1228,35 @@ class BF12CSRWeight:
         not mutate weight storage through unversioned raw aliases (such as
         ``Tensor.set_()`` or external NumPy/DLPack views) without revalidating.
         """
-        _evict_csr_validated(self.packed_dense, self.csr_row_ptr, self.csr_col_val)
-        n, k = self._validate_structure()
-        if self.device.type == "meta" or is_fake(self.packed_dense):
-            return self
-        stream_ctx = _validation_stream_context(self.device, cuda_stream)
-        dev_ctx = (
-            torch.cuda.device(self.device)
-            if self.device.type == "cuda"
-            else nullcontext()
-        )
-        with dev_ctx, stream_ctx:
-            if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "BF12CSRWeight CSR validation cannot synchronize during CUDA graph "
-                    "capture; validate weights before capture"
-                )
-            _validate_csr_contents(
-                self.packed_dense,
-                self.csr_row_ptr,
-                self.csr_col_val,
-                n,
-                k,
+        try:
+            n, k = self._validate_structure()
+            if self.device.type == "meta" or is_fake(self.packed_dense):
+                return self
+            stream_ctx = _validation_stream_context(self.device, cuda_stream)
+            dev_ctx = (
+                torch.cuda.device(self.device)
+                if self.device.type == "cuda"
+                else nullcontext()
             )
+            with dev_ctx, stream_ctx:
+                if (
+                    self.device.type == "cuda"
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    raise RuntimeError(
+                        "BF12CSRWeight CSR validation cannot synchronize during CUDA graph "
+                        "capture; validate weights before capture"
+                    )
+                _validate_csr_contents(
+                    self.packed_dense,
+                    self.csr_row_ptr,
+                    self.csr_col_val,
+                    n,
+                    k,
+                )
+        except BaseException:
+            _evict_csr_validated(self.packed_dense, self.csr_row_ptr, self.csr_col_val)
+            raise
         _record_validated_csr(
             self.packed_dense, self.csr_row_ptr, self.csr_col_val, n, k
         )

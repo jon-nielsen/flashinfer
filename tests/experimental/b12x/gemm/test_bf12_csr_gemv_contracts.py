@@ -2821,8 +2821,6 @@ def test_bf12_csr_cache_shared_registry_and_reentrant_eviction():
         owner_wrefs=(_DummyRef(), _DummyRef(), _DummyRef()),
         owner_storage_ptrs=(101, 202, 303),
         owner_min_nbytes=(3072, 68, 0),
-        orig_wrefs=(_DummyRef(), _DummyRef(), _DummyRef()),
-        orig_versions=(0, 0, 0),
         seen_tensors=({}, {}, {}),
     )
     try:
@@ -3033,8 +3031,10 @@ def test_bf12_csr_alias_cache_soundness_and_capture():
     assert not weight_mod._is_csr_cached_valid(dl4c_pd, dl4c_rp, dl4c_cv, n, k)
     assert key4c not in weight_mod._VALIDATED_CSR_CACHE
 
-    # (f) set_()-constructed alias (_version == 1) misses until explicitly validated,
-    # then both it and subsequent _version==0 aliases hit inside CUDA graph capture.
+    # (f) set_()-constructed alias (_version == 1) misses until explicitly validated;
+    # validating it merges into the existing certificate so original w5, w5_set, and
+    # fresh _version==0 aliases all hit inside CUDA graph capture, and mutating w5
+    # still invalidates and evicts both w5_set and fresh DLPack aliases.
     w5 = pack_bf12_csr_weight(w_bf16)
     set_pd = torch.empty(0, dtype=torch.uint8, device=device).set_(
         w5.packed_dense.untyped_storage(),
@@ -3067,9 +3067,80 @@ def test_bf12_csr_alias_cache_soundness_and_capture():
     )
     assert weight_mod._is_csr_cached_valid(set_pd, set_rp, set_cv, n, k)
     assert weight_mod._is_csr_cached_valid(
+        w5.packed_dense, w5.csr_row_ptr, w5.csr_col_val, n, k
+    )
+    assert weight_mod._is_csr_cached_valid(
         torch.from_dlpack(w5_set.packed_dense),
         torch.from_dlpack(w5_set.csr_row_ptr),
         torch.from_dlpack(w5_set.csr_col_val),
+        n,
+        k,
+    )
+    # Both original w5 and w5_set stay capture-ready after alias validation.
+    out_w5 = torch.empty((1, n), device=device, dtype=torch.float32)
+    out_w5_set = torch.empty((1, n), device=device, dtype=torch.float32)
+    g5 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g5):
+        bf12_csr_gemv(x, w5, output_dtype=torch.float32, out=out_w5)
+        bf12_csr_gemv(x, w5_set, output_dtype=torch.float32, out=out_w5_set)
+    g5.replay()
+    torch.cuda.synchronize()
+    assert torch.allclose(out_w5, ref_out, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(out_w5_set, ref_out, atol=1e-4, rtol=1e-4)
+    # Mutating original w5 must invalidate and evict both w5_set and fresh DLPack aliases.
+    w5.csr_row_ptr.zero_()
+    assert not weight_mod._is_csr_cached_valid(set_pd, set_rp, set_cv, n, k)
+    assert not weight_mod._is_csr_cached_valid(
+        torch.from_dlpack(w5.packed_dense),
+        torch.from_dlpack(w5.csr_row_ptr),
+        torch.from_dlpack(w5.csr_col_val),
+        n,
+        k,
+    )
+    with pytest.raises(ValueError, match="must be zero-padded"):
+        bf12_csr_gemv(x, w5_set, output_dtype=torch.float32)
+
+    # (f2) Same merge-on-record guarantee via eager _ensure_csr_validated_raw
+    # (validate_csr=False followed by eager bf12_csr_gemv on the set_() alias).
+    w5b = pack_bf12_csr_weight(w_bf16)
+    set5b_pd = torch.empty(0, dtype=torch.uint8, device=device).set_(
+        w5b.packed_dense.untyped_storage(),
+        0,
+        w5b.packed_dense.shape,
+        w5b.packed_dense.stride(),
+    )
+    set5b_rp = torch.empty(0, dtype=torch.int32, device=device).set_(
+        w5b.csr_row_ptr.untyped_storage(),
+        0,
+        w5b.csr_row_ptr.shape,
+        w5b.csr_row_ptr.stride(),
+    )
+    set5b_cv = torch.empty(0, dtype=torch.uint32, device=device).set_(
+        w5b.csr_col_val.untyped_storage(),
+        0,
+        w5b.csr_col_val.shape,
+        w5b.csr_col_val.stride(),
+    )
+    w5b_set = BF12CSRWeight.from_tensors(
+        set5b_pd,
+        set5b_rp,
+        set5b_cv,
+        exp_lut=w5b.exp_lut,
+        out_features=n,
+        in_features=k,
+        validate_csr=False,
+    )
+    out5b = bf12_csr_gemv(x, w5b_set, output_dtype=torch.float32)
+    assert torch.allclose(out5b, ref_out, atol=1e-4, rtol=1e-4)
+    assert weight_mod._is_csr_cached_valid(
+        w5b.packed_dense, w5b.csr_row_ptr, w5b.csr_col_val, n, k
+    )
+    w5b.csr_row_ptr.zero_()
+    assert not weight_mod._is_csr_cached_valid(set5b_pd, set5b_rp, set5b_cv, n, k)
+    assert not weight_mod._is_csr_cached_valid(
+        torch.from_dlpack(w5b.packed_dense),
+        torch.from_dlpack(w5b.csr_row_ptr),
+        torch.from_dlpack(w5b.csr_col_val),
         n,
         k,
     )
