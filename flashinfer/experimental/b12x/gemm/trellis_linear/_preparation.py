@@ -314,9 +314,7 @@ def _fake_out_features(plan_handle: int, svh: torch.Tensor) -> int:
     return plan.query.out_features if plan is not None else svh.shape[0]
 
 
-@torch.library.custom_op(
-    "b12x::trellis_dense_run", mutates_args=("c_tmp", "output", "workspace")
-)
+@torch.library.custom_op("b12x::trellis_dense_run", mutates_args=("c_tmp", "output"))
 def _trellis_dense_run(
     x: torch.Tensor,
     trellis: torch.Tensor,
@@ -365,9 +363,7 @@ def _trellis_dense_run_fake(
     return None
 
 
-@torch.library.custom_op(
-    "b12x::trellis_dense_run_functional", mutates_args=("c_tmp", "workspace")
-)
+@torch.library.custom_op("b12x::trellis_dense_run_functional", mutates_args=("c_tmp",))
 def _trellis_dense_run_functional(
     x: torch.Tensor,
     trellis: torch.Tensor,
@@ -416,7 +412,6 @@ def _trellis_dense_run_functional_fake(
     mutates_args=(
         "c_tmp",
         "output",
-        "workspace",
         "gemm_output",
         "rotated_f16",
         "input_f16",
@@ -495,7 +490,6 @@ def _trellis_dense_run_workspace_fake(
     "b12x::trellis_dense_run_functional_workspace",
     mutates_args=(
         "c_tmp",
-        "workspace",
         "gemm_output",
         "rotated_f16",
         "input_f16",

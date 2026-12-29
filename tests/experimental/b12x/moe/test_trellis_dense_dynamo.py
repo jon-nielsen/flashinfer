@@ -577,3 +577,38 @@ def test_spawned_processes_reproduce_plan_handles() -> None:
     assert all(result[0] == "ok" for result in results), results
     assert results[0][1] == results[1][1]
     assert all(result[2] == 1 for result in results)
+
+
+def test_dense_op_schemas_declare_written_buffers_only() -> None:
+    expected = {
+        "trellis_dense_run": ("c_tmp", "output"),
+        "trellis_dense_run_functional": ("c_tmp",),
+        "trellis_dense_run_workspace": (
+            "c_tmp",
+            "output",
+            "gemm_output",
+            "rotated_f16",
+            "input_f16",
+            "rotated_compute",
+            "gemm_output_f16",
+            "output_f16",
+        ),
+        "trellis_dense_run_functional_workspace": (
+            "c_tmp",
+            "gemm_output",
+            "rotated_f16",
+            "input_f16",
+            "rotated_compute",
+            "gemm_output_f16",
+            "output_f16",
+        ),
+    }
+    for op_name, written in expected.items():
+        schema = getattr(torch.ops.b12x, op_name).default._schema
+        annotated = {
+            argument.name
+            for argument in schema.arguments
+            if argument.alias_info is not None and argument.alias_info.is_write
+        }
+        assert annotated == set(written), op_name
+        assert "workspace" not in annotated, op_name
