@@ -376,12 +376,12 @@ def _trellis_dense_run(
     output: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
-    gemm_output: torch.Tensor | None = None,
-    rotated_f16: torch.Tensor | None = None,
-    input_f16: torch.Tensor | None = None,
-    rotated_compute: torch.Tensor | None = None,
-    gemm_output_f16: torch.Tensor | None = None,
-    output_f16: torch.Tensor | None = None,
+    gemm_output: torch.Tensor | None,
+    rotated_f16: torch.Tensor | None,
+    input_f16: torch.Tensor | None,
+    rotated_compute: torch.Tensor | None,
+    gemm_output_f16: torch.Tensor | None,
+    output_f16: torch.Tensor | None,
 ) -> None:
     _run_dense_op(
         plan_handle,
@@ -417,12 +417,12 @@ def _trellis_dense_run_fake(
     output: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
-    gemm_output: torch.Tensor | None = None,
-    rotated_f16: torch.Tensor | None = None,
-    input_f16: torch.Tensor | None = None,
-    rotated_compute: torch.Tensor | None = None,
-    gemm_output_f16: torch.Tensor | None = None,
-    output_f16: torch.Tensor | None = None,
+    gemm_output: torch.Tensor | None,
+    rotated_f16: torch.Tensor | None,
+    input_f16: torch.Tensor | None,
+    rotated_compute: torch.Tensor | None,
+    gemm_output_f16: torch.Tensor | None,
+    output_f16: torch.Tensor | None,
 ) -> None:
     validate_fake_plan_handle(plan_handle, "gemm.trellis_linear", op_name=_IN_PLACE_OP)
     return None
@@ -440,12 +440,12 @@ def _trellis_dense_run_functional(
     c_tmp: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
-    gemm_output: torch.Tensor | None = None,
-    rotated_f16: torch.Tensor | None = None,
-    input_f16: torch.Tensor | None = None,
-    rotated_compute: torch.Tensor | None = None,
-    gemm_output_f16: torch.Tensor | None = None,
-    output_f16: torch.Tensor | None = None,
+    gemm_output: torch.Tensor | None,
+    rotated_f16: torch.Tensor | None,
+    input_f16: torch.Tensor | None,
+    rotated_compute: torch.Tensor | None,
+    gemm_output_f16: torch.Tensor | None,
+    output_f16: torch.Tensor | None,
 ) -> torch.Tensor:
     return _run_dense_op(
         plan_handle,
@@ -479,12 +479,12 @@ def _trellis_dense_run_functional_fake(
     c_tmp: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
-    gemm_output: torch.Tensor | None = None,
-    rotated_f16: torch.Tensor | None = None,
-    input_f16: torch.Tensor | None = None,
-    rotated_compute: torch.Tensor | None = None,
-    gemm_output_f16: torch.Tensor | None = None,
-    output_f16: torch.Tensor | None = None,
+    gemm_output: torch.Tensor | None,
+    rotated_f16: torch.Tensor | None,
+    input_f16: torch.Tensor | None,
+    rotated_compute: torch.Tensor | None,
+    gemm_output_f16: torch.Tensor | None,
+    output_f16: torch.Tensor | None,
 ) -> torch.Tensor:
     return _fake_dense_output(x, _fake_out_features(plan_handle, svh, _FUNCTIONAL_OP))
 
@@ -509,16 +509,17 @@ def _emit_dense(
         state.weight.global_scale,
         state.weight.workspace,
     )
-    # Unprovided scratch buffers stay None; the eager chain allocates them
-    # unless a CUDA graph is being captured, where it fails closed.
-    scratch = {
-        "gemm_output": gemm_output,
-        "rotated_f16": rotated_f16,
-        "input_f16": input_f16,
-        "rotated_compute": rotated_compute,
-        "gemm_output_f16": gemm_output_f16,
-        "output_f16": output_f16,
-    }
+    # Optional mutated scratch arguments must be passed positionally: torch's
+    # ADInplaceOrView fallback indexes mutated positional args by schema index
+    # and raises IndexError when they arrive as kwargs.
+    scratch_args = (
+        gemm_output,
+        rotated_f16,
+        input_f16,
+        rotated_compute,
+        gemm_output_f16,
+        output_f16,
+    )
     if output is None:
         return _trellis_dense_run_functional(
             x,
@@ -526,7 +527,7 @@ def _emit_dense(
             state.launch.c_tmp,
             state.execution_lut,
             plan_handle,
-            **scratch,
+            *scratch_args,
         )
     _trellis_dense_run(
         x,
@@ -535,7 +536,7 @@ def _emit_dense(
         output,
         state.execution_lut,
         plan_handle,
-        **scratch,
+        *scratch_args,
     )
     return output
 

@@ -238,7 +238,7 @@ def test_prepared_plan_trace_emits_one_plan_handle_op() -> None:
         if node.op == "call_function" and node.target is op
     ]
     assert len(calls) == 1
-    assert calls[0].args[-1] == case.plan.handle
+    assert calls[0].args[10] == case.plan.handle
     assert "data_ptr" not in str(exported.graph_module.graph)
     assert result.shape == (M, N)
     assert result.dtype == torch.float16
@@ -425,8 +425,8 @@ def test_shared_payload_uses_caller_plan_handle() -> None:
             if node.op == "call_function" and node.target is op
         ]
         assert len(calls) == 1
-        assert calls[0].args[-1] == alias.handle
-        assert calls[0].args[-1] != owner.plan.handle
+        assert calls[0].args[10] == alias.handle
+        assert calls[0].args[10] != owner.plan.handle
         assert owner.state.plan_handle == owner.plan.handle
 
         def direct(source: torch.Tensor) -> torch.Tensor:
@@ -439,7 +439,7 @@ def test_shared_payload_uses_caller_plan_handle() -> None:
             if node.op == "call_function" and node.target is op
         ]
         assert len(direct_calls) == 1
-        assert direct_calls[0].args[-1] == owner.plan.handle
+        assert direct_calls[0].args[10] == owner.plan.handle
 
 
 def test_wrong_component_handle_is_rejected_by_fake() -> None:
@@ -643,20 +643,25 @@ def test_partial_caller_buffers_trace_without_allocations(
                 if node.op == "call_function" and node.target is op
             ]
             assert len(calls) == 1, op_name
-            assert calls[0].args[-1] == case.plan.handle, op_name
-            for name in ("gemm_output", "rotated_f16"):
-                # Caller buffers reach the op as graph inputs or attributes.
-                assert calls[0].kwargs[name].op in ("placeholder", "get_attr"), (
-                    op_name,
-                    name,
+            scratch_offset = 11 if op_name == "trellis_dense_run" else 10
+            assert calls[0].args[scratch_offset - 1] == case.plan.handle, op_name
+            assert calls[0].kwargs == {}, op_name
+            for offset, name in enumerate(
+                (
+                    "gemm_output",
+                    "rotated_f16",
+                    "input_f16",
+                    "rotated_compute",
+                    "gemm_output_f16",
+                    "output_f16",
                 )
-            for name in (
-                "gemm_output_f16",
-                "input_f16",
-                "rotated_compute",
-                "output_f16",
             ):
-                assert calls[0].kwargs[name] is None, (op_name, name)
+                argument = calls[0].args[scratch_offset + offset]
+                if name in ("gemm_output", "rotated_f16"):
+                    # Caller buffers reach the op as graph inputs or attributes.
+                    assert argument.op in ("placeholder", "get_attr"), (op_name, name)
+                else:
+                    assert argument is None, (op_name, name)
             allocations = [
                 node
                 for node in nodes
@@ -696,6 +701,12 @@ def _reject_dense_c_tmp(monkeypatch: pytest.MonkeyPatch, c_tmp: torch.Tensor) ->
             case.output,
             None,
             case.plan.handle,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
         )
     assert calls == []
 
