@@ -534,6 +534,11 @@ def run_trellis256_dense(
     """Run a session-materialized native or compact P24/P33 EXL3 linear."""
     if not isinstance(x, torch.Tensor) or not x.is_cuda:
         raise ValueError("x must be a CUDA tensor")
+    if torch.compiler.is_compiling():
+        raise RuntimeError(
+            "run_trellis256_dense compiled without a plan; use the prepared "
+            "trellis_linear API (trellis_linear.run)"
+        )
     with torch.cuda.device(x.device):
         return _run_trellis256_dense_current_device(
             x,
