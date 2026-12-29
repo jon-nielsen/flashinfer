@@ -1155,7 +1155,13 @@ def default_config(query, device):
         target_occupancy=occupancy,
         programmatic_serialization=False,
         evict_first=(
-            (
+            _is_single_m_tile_unswapped_tma(
+                query,
+                tile_m=p.mma_tiler_mn[0],
+                load_path=p.load_path,
+                swap_ab=p.swap_ab,
+            )
+            and (
                 p.sm_count <= 64
                 or (
                     query.recipe == "nvfp4"
@@ -1163,17 +1169,28 @@ def default_config(query, device):
                     and 48 <= query.max_rows <= 128
                 )
             )
-            and not query.rhs_prefetch_ready
-            and query.max_rows <= 128
-            and query.max_rows <= p.mma_tiler_mn[0]
-            and p.load_path == "tma"
-            and not p.swap_ab
         ),
         preserve_raster=(
             bool(p.policy.preserve_raster)
             if (query.recipe == "mxfp8" and query.max_rows >= 512)
             else None
         ),
+    )
+
+
+def _is_single_m_tile_unswapped_tma(
+    query: DenseGemmQuery,
+    *,
+    tile_m: int,
+    load_path: str,
+    swap_ab: bool,
+) -> bool:
+    return (
+        not query.rhs_prefetch_ready
+        and query.max_rows <= 128
+        and query.max_rows <= tile_m
+        and load_path == "tma"
+        and not swap_ab
     )
 
 
@@ -1396,6 +1413,36 @@ def _parameters(query, device):
             return p["large_m_unroll"] is True
         return True
 
+    weight_elems = int(query.out_features) * int(query.in_features)
+    dense_weight_bytes = (
+        (weight_elems * 9) // 16
+        if query.recipe == "nvfp4"
+        else (weight_elems * 17) // 32
+        if query.recipe == "mxfp4"
+        else (weight_elems * 33) // 32
+    )
+
+    def sm121_single_m_tile_evict_first(p):
+        # On SM121 (<= 64 SMs, 24 MiB L2), single-M-tile unswapped TMA GEMMs
+        # read every weight block strictly once per call. For weights >= 12 MiB,
+        # leaving evict_first=False in the default race allows L2-warm
+        # microbenchmarks to select non-streaming loads that regress cold-DRAM
+        # latency by 4.5%-20.5% across measured NVFP4/MXFP8 shapes (M=1..128).
+        # Audit effort lifts all efficiency predicates.
+        if (
+            not _is_sm121_device(device)
+            or dense_weight_bytes < (12 << 20)
+            or (effective_sm_count is not None and effective_sm_count > 64)
+            or not _is_single_m_tile_unswapped_tma(
+                query,
+                tile_m=p["tile_m"],
+                load_path=p["load_path"],
+                swap_ab=p["swap_ab"],
+            )
+        ):
+            return True
+        return p["evict_first"] is True
+
     def sm121_tile_256_efficiency(p):
         if p["tile_n"] != 256 or not _is_sm121_device(device):
             return True
@@ -1414,8 +1461,8 @@ def _parameters(query, device):
         return True
 
     def compact_mxfp8_search(p):
-        # Prune dominated high-SM SM120 MXFP8 tile/split-K combinations during
-        # default search; audit effort lifts all efficiency predicates.
+        # Prune dominated high-SM SM120 and SM121 MXFP8 tile/split-K combinations
+        # during default search; audit effort lifts all efficiency predicates.
         if query.recipe != "mxfp8":
             return True
         tm, tn, tk = p["tile_m"], p["tile_n"], p["tile_k"]
@@ -1468,13 +1515,17 @@ def _parameters(query, device):
             narrow_output_swap,
             reuse_rows,
             bk64_force_unroll,
+            sm121_single_m_tile_evict_first,
             sm121_tile_256_efficiency,
         )
         if constrained
         else ()
     )
     high_sm = _module__lib_dense_gemm_config._is_high_sm_sm120_device(device)
-    if constrained and high_sm and query.recipe == "mxfp8":
+    sm121_compact = (
+        _is_sm121_device(device) and query.max_rows >= 64 and query.out_features >= 4096
+    )
+    if constrained and (high_sm or sm121_compact) and query.recipe == "mxfp8":
         default_payload = asdict(default_config(query, device))
         if compact_mxfp8_search(default_payload):
             base_eff = (*base_eff, compact_mxfp8_search)
@@ -1507,7 +1558,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=56,
+    candidate_contract_version=58,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),

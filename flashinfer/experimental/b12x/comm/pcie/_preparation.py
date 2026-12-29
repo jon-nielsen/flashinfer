@@ -25,6 +25,7 @@ _OWNER_SURFACES = frozenset(
     (
         "DcpTopKOwnerExchange.stage_candidates",
         "SmP2PAllGather.all_gather_to_dst",
+        "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag",
         "DcpKvGather.gather",
         "DcpKvReconstruct.reconstruct",
         "VocabParallelArgmax.fused_add_argmax",

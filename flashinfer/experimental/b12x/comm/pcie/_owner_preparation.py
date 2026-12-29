@@ -40,6 +40,8 @@ def _runtime_slab_bytes(runtime) -> int:
     layout = getattr(runtime, "_layout", None)
     if layout is not None and hasattr(layout, "bytes"):
         return int(layout.bytes)
+    if layout is not None and hasattr(layout, "slab_bytes"):
+        return int(layout.slab_bytes)
     if runtime.__class__.__name__ == "PCIeVocabParallelArgmax":
         from ._vocab_argmax_cute import SLAB_BYTES
 
@@ -70,6 +72,7 @@ def _surface_for_runtime(runtime) -> str:
     return {
         "PCIeDCPTopKOwnerExchange": "DcpTopKOwnerExchange.stage_candidates",
         "PCIeSmP2PAllGather": "SmP2PAllGather.all_gather_to_dst",
+        "PCIeWireMxfp8RSAG": "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag",
         "PCIeDCPKVGather": "DcpKvGather.gather",
         "PCIeDCPKVReconstruct": "DcpKvReconstruct.reconstruct",
         "PCIeVocabParallelArgmax": "VocabParallelArgmax.fused_add_argmax",
@@ -201,6 +204,110 @@ def query_from_runtime(
             "shard_capacity": int(runtime.shard_capacity),
             "slab_bytes": _runtime_slab_bytes(runtime),
         }
+    elif surface == "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag":
+        import torch
+
+        inp = raw["inp"]
+        norm_weight = raw["norm_weight"]
+        residual = raw.get("residual")
+        out_values = raw.get("out_values")
+        out_scale_rows = raw.get("out_scale_rows")
+        out_scale_mma = raw.get("out_scale_mma")
+        residual_out = raw.get("residual_out")
+        write_scale_rows = bool(raw.get("write_scale_rows", True))
+        write_scale_mma = bool(raw.get("write_scale_mma", True))
+        zero_centered = bool(raw.get("zero_centered", False))
+        release_dependents = bool(raw.get("release_dependents", False))
+        if not write_scale_rows and not write_scale_mma:
+            raise ValueError(
+                "at least one of write_scale_rows or write_scale_mma must be True"
+            )
+        if inp.device != runtime.device:
+            raise ValueError(
+                f"inp device {inp.device} does not match runtime device {runtime.device}"
+            )
+        if inp.ndim != 2 or int(inp.shape[1]) != int(runtime.row_elems):
+            raise ValueError(
+                f"inp must have shape [M, {runtime.row_elems}], got {tuple(inp.shape)}"
+            )
+        if inp.dtype != torch.bfloat16 or not inp.is_contiguous():
+            raise ValueError("inp must be contiguous bfloat16")
+        rows = int(inp.shape[0])
+        if rows <= 0 or rows > int(runtime.max_rows) or rows % int(runtime.world_size):
+            raise ValueError(
+                f"rows must be a positive multiple of {runtime.world_size} <= {runtime.max_rows}, got {rows}"
+            )
+        if (
+            norm_weight.device != runtime.device
+            or tuple(norm_weight.shape) != (int(runtime.row_elems),)
+            or norm_weight.dtype != torch.bfloat16
+            or not norm_weight.is_contiguous()
+        ):
+            raise ValueError(
+                f"norm_weight must be contiguous bfloat16 of shape ({runtime.row_elems},)"
+            )
+        shard_rows = rows // int(runtime.world_size)
+        if residual is not None:
+            if (
+                residual.device != runtime.device
+                or residual.dtype != torch.bfloat16
+                or not residual.is_contiguous()
+                or tuple(residual.shape)
+                not in (
+                    (shard_rows, int(runtime.row_elems)),
+                    (rows, int(runtime.row_elems)),
+                )
+            ):
+                raise ValueError(
+                    f"residual must be contiguous bfloat16 of shape "
+                    f"({shard_rows}, {runtime.row_elems}) or ({rows}, {runtime.row_elems})"
+                )
+        if residual_out is not None:
+            if (
+                residual_out.device != runtime.device
+                or residual_out.dtype != torch.bfloat16
+                or not residual_out.is_contiguous()
+                or tuple(residual_out.shape) != (shard_rows, int(runtime.row_elems))
+            ):
+                raise ValueError(
+                    f"residual_out must be contiguous bfloat16 of shape ({shard_rows}, {runtime.row_elems})"
+                )
+        blocks = runtime._resolve_blocks(shard_rows, grid_x=raw.get("grid_x"))
+        controls = {
+            "rows": rows,
+            "row_elems": int(runtime.row_elems),
+            "rs_wire": str(runtime.rs_wire),
+            "has_residual": residual is not None,
+            "write_residual_out": residual_out is not None,
+            "write_scale_rows": write_scale_rows,
+            "write_scale_mma": write_scale_mma,
+            "zero_centered": zero_centered,
+            "threads": int(runtime.threads),
+            "pairwise": bool(runtime.pairwise),
+            "release_dependents": release_dependents,
+            "blocks": int(blocks),
+            "inp": _tensor_call(inp),
+            "norm_weight": _tensor_call(norm_weight),
+            "residual": None if residual is None else _tensor_call(residual),
+            "out_values": None if out_values is None else _tensor_call(out_values),
+            "out_scale_rows": (
+                None if out_scale_rows is None else _tensor_call(out_scale_rows)
+            ),
+            "out_scale_mma": (
+                None if out_scale_mma is None else _tensor_call(out_scale_mma)
+            ),
+            "residual_out": (
+                None if residual_out is None else _tensor_call(residual_out)
+            ),
+        }
+        setup = {
+            "max_rows": int(runtime.max_rows),
+            "row_elems": int(runtime.row_elems),
+            "rs_wire": str(runtime.rs_wire),
+            "pairwise": bool(runtime.pairwise),
+            "threads": int(runtime.threads),
+            "slab_bytes": _runtime_slab_bytes(runtime),
+        }
     elif surface == "DcpKvGather.gather":
         from .pcie_dcp_kv_gather import compute_gather_launch_config
 
@@ -249,10 +356,14 @@ def query_from_runtime(
         if scratch_indices is not None:
             controls["scratch_indices"] = _tensor_call(scratch_indices)
         if raw.get("slot") is not None:
-            slot = int(raw["slot"])
-            if slot not in (0, 1):
-                raise ValueError(f"slot must be 0 or 1, got {slot!r}")
-            controls["slot"] = slot
+            raw_slot = raw["slot"]
+            if (
+                isinstance(raw_slot, bool)
+                or not isinstance(raw_slot, int)
+                or raw_slot not in (0, 1)
+            ):
+                raise ValueError(f"slot must be 0 or 1, got {raw_slot!r}")
+            controls["slot"] = raw_slot
         setup = {
             "max_rows": int(runtime.max_rows),
             "topk": int(runtime.topk),
@@ -530,6 +641,24 @@ def compile_owner_surface(query_payload, ordinal):
                 threads=int(call["threads"]),
                 device_index=ordinal,
             )
+        if query.surface == "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag":
+            from ._wire_mxfp8_cute import get_wire_mxfp8_rsag_launcher
+
+            return get_wire_mxfp8_rsag_launcher(
+                world_size=query.world_size,
+                rank=query.rank,
+                rs_wire=str(call["rs_wire"]),
+                row_elems=int(call["row_elems"]),
+                has_residual=bool(call["has_residual"]),
+                write_residual_out=bool(call["write_residual_out"]),
+                write_scale_rows=bool(call["write_scale_rows"]),
+                write_scale_mma=bool(call["write_scale_mma"]),
+                zero_centered=bool(call["zero_centered"]),
+                threads=int(call["threads"]),
+                pairwise=bool(call["pairwise"]),
+                release_dependents=bool(call["release_dependents"]),
+                device=ordinal,
+            )
         if query.surface == "DcpKvGather.gather":
             from ._dcp_kv_gather_cute import _get_compiled_kv_gather
 
@@ -754,6 +883,11 @@ def plan(
         or int(query.call["record_bytes"]) != int(runtime.record_bytes)
     ):
         raise ValueError("query geometry differs from the DCP KV gather owner")
+    if query.surface == "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag" and (
+        int(query.call["row_elems"]) != int(runtime.row_elems)
+        or str(query.call["rs_wire"]) != str(runtime.rs_wire)
+    ):
+        raise ValueError("query geometry differs from the WireMxfp8RSAG owner")
 
     slab = int(query.setup["slab_bytes"])
     memory = FixedMemoryRequirements(
@@ -855,6 +989,99 @@ def prepared_call(state, **actual):
         return PreparedCall(
             run=lambda: runtime._run_prepared(state, inp, out=out),
             output=out,
+            capture_safe=True,
+            capture_context=lambda: runtime._capture_prepared(state),
+        )
+    if query.surface == "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag":
+        import torch
+
+        from .pcie_wire_mxfp8 import scale_mma_num_bytes
+
+        inp = actual["inp"]
+        norm_weight = actual["norm_weight"]
+        residual = actual.get("residual")
+        eps = float(actual.get("eps", 1e-6))
+        rows = int(inp.shape[0])
+        if int(query.call["rows"]) != rows:
+            raise ValueError(
+                f"runtime rows ({rows}) differs from prepared rows ({query.call['rows']})"
+            )
+        shard_rows = rows // int(runtime.world_size)
+        groups_k = int(runtime.row_elems) // 32
+        write_scale_rows = bool(
+            actual.get("write_scale_rows", query.call["write_scale_rows"])
+        )
+        write_scale_mma = bool(
+            actual.get("write_scale_mma", query.call["write_scale_mma"])
+        )
+        zero_centered = bool(actual.get("zero_centered", query.call["zero_centered"]))
+        release_dependents = bool(
+            actual.get("release_dependents", query.call["release_dependents"])
+        )
+        grid_x_arg = actual.get("grid_x")
+        blocks = runtime._resolve_blocks(
+            shard_rows,
+            grid_x=int(query.call["blocks"]) if grid_x_arg is None else grid_x_arg,
+        )
+        residual_out = actual.get("residual_out")
+        write_residual_out = (
+            bool(query.call["write_residual_out"]) if residual_out is None else True
+        )
+        runtime._validate_prepared_state(
+            state,
+            rows=rows,
+            has_residual=residual is not None,
+            write_residual_out=write_residual_out,
+            write_scale_rows=write_scale_rows,
+            write_scale_mma=write_scale_mma,
+            zero_centered=zero_centered,
+            release_dependents=release_dependents,
+            blocks=blocks,
+        )
+        out_scale_rows = actual.get("out_scale_rows")
+        if not write_scale_rows and out_scale_rows is not None:
+            raise ValueError(
+                "out_scale_rows must be None when write_scale_rows is False"
+            )
+        out_scale_mma = actual.get("out_scale_mma")
+        if not write_scale_mma and out_scale_mma is not None:
+            raise ValueError("out_scale_mma must be None when write_scale_mma is False")
+        out_values = actual.get("out_values")
+        if out_values is None:
+            out_values = torch.empty(
+                (rows, int(runtime.row_elems)),
+                dtype=torch.float8_e4m3fn,
+                device=runtime.device,
+            )
+        if write_scale_rows and out_scale_rows is None:
+            out_scale_rows = torch.empty(
+                (rows, groups_k), dtype=torch.uint8, device=runtime.device
+            )
+        if write_scale_mma and out_scale_mma is None:
+            out_scale_mma = torch.empty(
+                (scale_mma_num_bytes(rows, int(runtime.row_elems)),),
+                dtype=torch.uint8,
+                device=runtime.device,
+            )
+        if write_residual_out and residual_out is None:
+            residual_out = torch.empty(
+                (shard_rows, int(runtime.row_elems)),
+                dtype=torch.bfloat16,
+                device=runtime.device,
+            )
+        return PreparedCall(
+            run=lambda: runtime._run_prepared(
+                state,
+                inp,
+                norm_weight,
+                eps=eps,
+                residual=residual,
+                out_values=out_values,
+                out_scale_rows=out_scale_rows,
+                out_scale_mma=out_scale_mma,
+                residual_out=residual_out,
+            ),
+            output=out_values,
             capture_safe=True,
             capture_context=lambda: runtime._capture_prepared(state),
         )
@@ -963,6 +1190,7 @@ def prepared_call(state, **actual):
         planar_index = bool(
             actual.get("planar_index", query.call.get("planar_index", False))
         )
+        blocks = actual.get("blocks", query.call.get("blocks"))
         runtime._validate_prepared_state(
             state,
             bounds_i64=bounds_i64,
@@ -983,6 +1211,7 @@ def prepared_call(state, **actual):
                 local_page_bytes=local_page_bytes,
                 group_bytes=group_bytes,
                 planar_index=planar_index,
+                blocks=blocks,
             ),
             output=dst,
             capture_safe=True,

@@ -137,6 +137,45 @@ def test_tuning_config_from_config_and_validation_reject_invalid_values():
 
 
 @pytest.mark.cpu_only
+def test_varlen_default_prunes_dominated_small_tile_n_while_preserving_audit():
+    from b12x.preparation import DeviceIdentity
+
+    gb10 = DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+
+    assert TUNING.candidate_contract_version == 6
+    for dev in (gb10, sm120, None):
+        for head_dim in (64, 72, 128):
+            q_def = _base_query(
+                q_head_dim=head_dim,
+                v_head_dim=head_dim,
+                max_seqlen_k=64,
+                autotune_effort="default",
+            )
+            default_cfg = TUNING.default_config(q_def, dev)
+            def_choices = [cfg for _, cfg in TUNING.choices(q_def, dev)]
+            assert default_cfg in def_choices
+            assert all(cfg.tile_n >= 48 for cfg in def_choices)
+
+            # Audit lifts efficiency predicates so tile_n in (16, 32) remain reachable.
+            q_aud = replace(q_def, autotune_effort="audit")
+            aud_choices = [cfg for _, cfg in TUNING.choices(q_aud, dev)]
+            assert {16, 32} <= {cfg.tile_n for cfg in aud_choices}
+
+    # Short contexts (max_seqlen_k < 64), tight sliding windows (window_size_left < 48),
+    # and D > 128 keep tile_n in (16, 32) at default effort.
+    for q_keep in (
+        _base_query(q_head_dim=128, v_head_dim=128, max_seqlen_k=32),
+        _base_query(
+            q_head_dim=128, v_head_dim=128, max_seqlen_k=1024, window_size_left=32
+        ),
+        _base_query(q_head_dim=256, v_head_dim=256, max_seqlen_k=1024),
+    ):
+        keep_tile_ns = {cfg.tile_n for _, cfg in TUNING.choices(q_keep, gb10)}
+        assert {16, 32} <= keep_tile_ns
+
+
+@pytest.mark.cpu_only
 def test_scalar_and_device_validation_helpers():
     assert _contracts.validate_window_size(None) == (-1, -1)
     assert _contracts.validate_window_size(-1) == (-1, -1)
@@ -1845,8 +1884,10 @@ def test_varlen_aliasing_alignment_pool_and_cross_variant_guards_on_cuda():
         scratch_bytes = ((int(v_spec.shape[0]) + 255) // 256) * 256
         out_bytes = out.numel() * out.element_size()
         pool = torch.empty(scratch_bytes + out_bytes, device=device, dtype=torch.uint8)
-        pool_scratch = pool[:scratch_bytes]
-        pool_out = pool[scratch_bytes:].view(torch.bfloat16).view_as(out)
+        pool_scratch = pool.narrow(0, 0, scratch_bytes)
+        pool_out = (
+            pool.narrow(0, scratch_bytes, out_bytes).view(torch.bfloat16).view_as(out)
+        )
         pool_out.fill_(float("nan"))
         varlen.run_out(q, k, v, cu, out=pool_out, scratch=pool_scratch, plan=v_plan)
         torch.cuda.synchronize(device)

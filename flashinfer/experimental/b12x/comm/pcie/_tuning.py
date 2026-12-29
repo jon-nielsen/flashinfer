@@ -50,6 +50,7 @@ SURFACES = {
     "DcpAllToAllPool.kimi_topk16": (2, 4, 8, 16),
     "DcpTopKOwnerExchange.stage_candidates": (2, 3, 4, 6, 8, 16),
     "SmP2PAllGather.all_gather_to_dst": (2, 3, 4, 6, 8, 16),
+    "WireMxfp8RSAG.rs_rmsnorm_mxfp8_ag": (2, 3, 4, 6, 8),
     "DcpKvGather.gather": (2, 3, 4, 6, 8, 16),
     "DcpKvReconstruct.reconstruct": (2, 3, 4, 6, 8, 16),
     "VocabParallelArgmax.fused_add_argmax": (8, 12, 16),

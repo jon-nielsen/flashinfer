@@ -3782,6 +3782,7 @@ def _w4a8_dynamic_materialized_enabled(
 
 
 _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS = 3072
+_MOE_W4A8_SM121_CLAMPED_RELU2_CSF_P2_MIN_TOKENS = 24
 _W4A8_PACKED_M32_MIN_TOKENS = 256
 _W4A8_PACKED_M32_MAX_TOKENS = 2048
 
@@ -3811,7 +3812,11 @@ def _w4a8_asym_csf_phase2_core_eligible(
         return False
     if hidden_size is not None and int(hidden_size) % 256 != 0:
         return False
-    if intermediate_size is not None and int(intermediate_size) % 64 != 0:
+    required_inter_align = 128 if activation == "clamped_relu2" else 64
+    if (
+        intermediate_size is not None
+        and int(intermediate_size) % required_inter_align != 0
+    ):
         return False
     return True
 
@@ -17291,6 +17296,7 @@ def _launch_dynamic_flat(
         compiled,
         max_active_clusters=mac,
         reserve_sms=launch_reserve_sms,
+        reserved_sms=reserve_sms,
         device=a.device,
         stream=launch_stream,
         uses_cooperative_frontend=(
@@ -18748,6 +18754,7 @@ def _launch_compact_micro_flat(
         w1_prefill_global=w1_prefill_global,
         w2_prefill_global=w2_prefill_global,
         cooperative=True,
+        reserve_sms=reserve_sms,
     )
 
 
