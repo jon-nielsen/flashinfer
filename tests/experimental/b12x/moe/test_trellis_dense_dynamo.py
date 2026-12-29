@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import multiprocessing as mp
 from types import SimpleNamespace
 
@@ -36,9 +35,26 @@ SCRATCH_NAMES = (
 )
 
 
+class _NoopCudaDevice:
+    """Type-preserving no-op replacement for torch.cuda.device.
+
+    torch.cuda._utils uses ``isinstance(device, torch.cuda.device)``; a lambda
+    replacement makes that internal probe raise TypeError during Dynamo tracing.
+    """
+
+    def __init__(self, _device: object) -> None:
+        pass
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
 @pytest.fixture(autouse=True)
 def _cpu_cuda_device(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(torch.cuda, "device", lambda _device: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "device", _NoopCudaDevice)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
 
@@ -523,7 +539,7 @@ def test_unbacked_plan_handle_traces() -> None:
 
 def _spawn_handle_worker(queue) -> None:
     try:
-        torch.cuda.device = lambda _device: contextlib.nullcontext()
+        torch.cuda.device = _NoopCudaDevice
         torch.cuda.is_current_stream_capturing = lambda: False
         with FakeTensorMode(allow_non_fake_inputs=True):
             first = _prepared_case()
