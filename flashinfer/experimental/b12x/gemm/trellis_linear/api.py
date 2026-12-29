@@ -101,6 +101,7 @@ def run(
         rotated_compute=rotated_compute,
         gemm_output_f16=gemm_output_f16,
         output_f16=output_f16,
+        plan_handle=plan.handle,
     )
 
 
