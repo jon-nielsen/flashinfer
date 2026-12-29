@@ -11,13 +11,14 @@ from torch._dynamo.backends.common import aot_autograd
 from torch._subclasses.fake_tensor import FakeTensorMode
 
 import b12x.preparation.types as preparation_types
+from b12x.gemm import trellis_linear
 from b12x.gemm.trellis_linear import api as trellis_api
 from b12x.gemm.trellis_linear import _preparation as trellis_preparation
 from b12x.gemm.trellis_linear._tuning import TUNING, TrellisQuery
 from b12x.moe._shared.kernels.w4a16.kernel import execution
 from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
 from b12x.moe._shared.kernels.w4a16.prepare import PreparedTrellis256DenseWeight
-from b12x.preparation import MemoryRequirements, Plan, PreparationSession
+from b12x.preparation import MemoryRequirements, Plan, PreparedCall, PreparationSession
 from b12x.preparation.device import DetectedDevice
 from b12x.preparation.types import DeviceIdentity, Selection, _Prepared
 
@@ -252,21 +253,21 @@ def test_fake_shape_and_dtype_for_functional_out_and_workspace_variants() -> Non
             "functional",
             SCRATCH_NAMES,
             torch.float16,
-            "trellis_dense_run_functional_workspace",
+            "trellis_dense_run_functional",
         ),
         (
             "partial_workspace",
             "provided",
             ("gemm_output", "rotated_f16"),
             torch.float16,
-            "trellis_dense_run_workspace",
+            "trellis_dense_run",
         ),
         (
             "out_workspace",
             "provided",
             SCRATCH_NAMES,
             torch.bfloat16,
-            "trellis_dense_run_workspace",
+            "trellis_dense_run",
         ),
     )
     for name, output_mode, provided, dtype, op_name in variants:
@@ -580,29 +581,13 @@ def test_spawned_processes_reproduce_plan_handles() -> None:
 
 
 def test_dense_op_schemas_declare_written_buffers_only() -> None:
+    scratch_written = ("c_tmp",) + SCRATCH_NAMES
     expected = {
-        "trellis_dense_run": ("c_tmp", "output"),
-        "trellis_dense_run_functional": ("c_tmp",),
-        "trellis_dense_run_workspace": (
-            "c_tmp",
-            "output",
-            "gemm_output",
-            "rotated_f16",
-            "input_f16",
-            "rotated_compute",
-            "gemm_output_f16",
-            "output_f16",
-        ),
-        "trellis_dense_run_functional_workspace": (
-            "c_tmp",
-            "gemm_output",
-            "rotated_f16",
-            "input_f16",
-            "rotated_compute",
-            "gemm_output_f16",
-            "output_f16",
-        ),
+        "trellis_dense_run": ("c_tmp", "output") + SCRATCH_NAMES,
+        "trellis_dense_run_functional": scratch_written,
     }
+    assert not hasattr(torch.ops.b12x, "trellis_dense_run_workspace")
+    assert not hasattr(torch.ops.b12x, "trellis_dense_run_functional_workspace")
     for op_name, written in expected.items():
         schema = getattr(torch.ops.b12x, op_name).default._schema
         annotated = {
@@ -612,3 +597,219 @@ def test_dense_op_schemas_declare_written_buffers_only() -> None:
         }
         assert annotated == set(written), op_name
         assert "workspace" not in annotated, op_name
+        optional = {
+            argument.name
+            for argument in schema.arguments
+            if argument.type.kind() == "OptionalType"
+        }
+        assert optional == set(SCRATCH_NAMES) | {"execution_lut"}, op_name
+
+
+def _is_allocation(node) -> bool:
+    target = node.target
+    return target in (torch.empty, torch.empty_like) or "aten.empty" in str(target)
+
+
+def test_partial_caller_buffers_trace_without_allocations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        trellis_preparation,
+        "_empty_dense_scratch",
+        lambda *_args: pytest.fail("traced path allocated scratch"),
+        raising=False,
+    )
+    provided = ("gemm_output", "rotated_f16")
+    for output_mode, op_name in (
+        ("provided", "trellis_dense_run"),
+        ("functional", "trellis_dense_run_functional"),
+    ):
+        torch._dynamo.reset()
+        with FakeTensorMode(allow_non_fake_inputs=True):
+            case = _prepared_case(output_mode=output_mode, provided=provided)
+
+            def forward(source: torch.Tensor) -> torch.Tensor:
+                return trellis_api.run(
+                    source, plan=case.plan, output=case.output, **case.scratch
+                )
+
+            exported = torch._dynamo.export(forward)(case.x)
+            result = exported.graph_module(case.x)
+            nodes = list(exported.graph_module.graph.nodes)
+            op = getattr(torch.ops.b12x, op_name).default
+            calls = [
+                node
+                for node in nodes
+                if node.op == "call_function" and node.target is op
+            ]
+            assert len(calls) == 1, op_name
+            assert calls[0].args[-1] == case.plan.handle, op_name
+            for name in ("gemm_output", "rotated_f16"):
+                # Caller buffers reach the op as graph inputs or attributes.
+                assert calls[0].kwargs[name].op in ("placeholder", "get_attr"), (
+                    op_name,
+                    name,
+                )
+            for name in (
+                "gemm_output_f16",
+                "input_f16",
+                "rotated_compute",
+                "output_f16",
+            ):
+                assert calls[0].kwargs[name] is None, (op_name, name)
+            allocations = [
+                node
+                for node in nodes
+                if node.op == "call_function" and _is_allocation(node)
+            ]
+            # The functional fake allocates while tracing, so the exported graph
+            # of either form carries no allocation node at all.
+            assert allocations == [], op_name
+            assert result.shape == (M, N), op_name
+            assert result.dtype == torch.float16, op_name
+
+
+def _reject_dense_c_tmp(monkeypatch: pytest.MonkeyPatch, c_tmp: torch.Tensor) -> None:
+    calls = []
+    monkeypatch.setattr(
+        execution,
+        "_run_trellis256_dense_current_device",
+        lambda *args, **kwargs: calls.append(kwargs),
+    )
+    case = _prepared_case(device="cpu")
+    monkeypatch.setattr(
+        trellis_preparation,
+        "require_prepared",
+        lambda plan, _component, _device=None: plan._prepared.state,
+    )
+    assert case.state.c_tmp_elements == 64
+    with pytest.raises(ValueError, match="c_tmp"):
+        torch.ops.b12x.trellis_dense_run(
+            case.x,
+            case.weight.trellis,
+            case.weight.suh,
+            case.weight.svh,
+            case.weight.scale,
+            case.weight.global_scale,
+            case.weight.workspace,
+            c_tmp,
+            case.output,
+            None,
+            case.plan.handle,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("label", "c_tmp"),
+    (
+        ("too_small", lambda: torch.zeros(63, dtype=torch.float32)),
+        ("wrong_dtype", lambda: torch.zeros(64, dtype=torch.float64)),
+        ("non_contiguous", lambda: torch.zeros(64, 2, dtype=torch.float32).t()),
+        ("misaligned", lambda: torch.zeros(66, dtype=torch.float32)[1:65]),
+    ),
+)
+def test_dense_op_rejects_invalid_c_tmp_before_launch(
+    monkeypatch: pytest.MonkeyPatch, label: str, c_tmp
+) -> None:
+    assert int(c_tmp().data_ptr()) % 16 == (4 if label == "misaligned" else 0)
+    _reject_dense_c_tmp(monkeypatch, c_tmp())
+
+
+def test_dense_op_rejects_c_tmp_on_wrong_device_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("the CPU fixture cannot place x on a different device than c_tmp")
+    case = _prepared_case(device="cuda")
+    _reject_dense_c_tmp(monkeypatch, torch.zeros(64, dtype=torch.float32, device="cpu"))
+
+
+@pytest.mark.parametrize(
+    ("op_name", "output_mode"),
+    (("trellis_dense_run", "provided"), ("trellis_dense_run_functional", "functional")),
+)
+def test_fake_error_names_called_op(op_name: str, output_mode: str) -> None:
+    foreign = Plan(
+        contract=SimpleNamespace(component_id="gemm.foreign"),
+        query=_query(),
+        _compile_jobs=lambda _config, _device: (),
+        _memory_requirements=lambda _config, _device: MemoryRequirements(),
+        _materialize=lambda _selection, _device: None,
+    )
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        case = _prepared_case(output_mode=output_mode)
+
+        def forward(source: torch.Tensor) -> torch.Tensor:
+            return case.state.run(
+                source, output=case.output, plan_handle=foreign.handle
+            )
+
+        with pytest.raises((ValueError, RuntimeError), match=op_name):
+            torch._dynamo.export(forward)(case.x)
+
+
+def _sm12x_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    major, minor = torch.cuda.get_device_capability()
+    return major == 12 and minor in (0, 1)
+
+
+@pytest.mark.skipif(not _sm12x_available(), reason="requires an SM120/SM121 GPU")
+def test_dense_compiled_caller_buffers_match_eager_and_cuda_graph(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.undo()  # the real torch.cuda.device and capture query are needed here
+    device = torch.device("cuda", torch.cuda.current_device())
+    m, features = 3, 128
+    trellis = torch.randint(-32768, 32767, (8, 8, 96), dtype=torch.int16, device=device)
+    scale = torch.ones((features,), dtype=torch.float16, device=device)
+    weight = trellis_linear.prepare_weight(
+        trellis,
+        scale,
+        scale.clone(),
+        mcg=torch.tensor(0xCBAC1FED, dtype=torch.uint32, device=device),
+        params_dtype=torch.float16,
+    )
+    x = torch.randn((m, features), dtype=torch.float16, device=device)
+    buffers = {
+        name: torch.empty_like(x) for name in ("output", "gemm_output", "rotated_f16")
+    }
+    c_tmp = torch.empty((1 << 20,), dtype=torch.float32, device=device)
+
+    def identity_hadamard(source, destination, _left, _right, _scale) -> None:
+        destination.copy_(source)
+
+    def compiled(source: torch.Tensor) -> torch.Tensor:
+        return trellis_api.run(source, plan=plan, **buffers)
+
+    query = trellis_preparation.query_from_weight(
+        weight,
+        max_rows=m,
+        input_dtype=x.dtype,
+        hadamard_128=identity_hadamard,
+        gemm_output_provided=True,
+        rotated_f16_provided=True,
+    )
+    plan = trellis_preparation.plan(
+        query, weight=weight, c_tmp=c_tmp, hadamard_128=identity_hadamard
+    )
+    request = plan.request(
+        name="trellis",
+        prepare_call=lambda state: PreparedCall(run=lambda: state.run(x, **buffers)),
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.prepare((request,))
+        expected = compiled(x).clone()
+        compiled_fn = torch.compile(compiled, fullgraph=True, dynamic=False)
+        assert torch.equal(compiled_fn(x), expected)
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            captured = compiled_fn(x)
+        buffers["output"].fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.equal(captured, expected)

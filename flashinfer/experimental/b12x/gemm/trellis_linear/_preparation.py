@@ -169,6 +169,13 @@ class _TrellisExecutionState:
     grid_cap: int
     c_tmp_owner: tuple[object, ...] | None
     plan_handle: int
+    # Required c_tmp element count; states built outside materialize() fall back
+    # to the size of the launch buffer they were built with.
+    c_tmp_elements: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.c_tmp_elements is None:
+            object.__setattr__(self, "c_tmp_elements", int(self.launch.c_tmp.numel()))
 
     @property
     def __b12x_dependencies__(self):
@@ -252,6 +259,27 @@ def _dense_weight_with_runtime_tensors(weight, **tensors):
     return rebound
 
 
+def _validate_dense_c_tmp(c_tmp: torch.Tensor, device, required: int) -> None:
+    """Apply the plan.memory() c_tmp checks at kernel launch time."""
+    if not isinstance(c_tmp, torch.Tensor):
+        raise ValueError("Trellis c_tmp must be a tensor")
+    if c_tmp.device != device:
+        raise ValueError(
+            f"Trellis c_tmp device {c_tmp.device} differs from x device {device}"
+        )
+    if c_tmp.dtype != torch.float32:
+        raise ValueError(f"Trellis c_tmp dtype {c_tmp.dtype} is not torch.float32")
+    if not c_tmp.is_contiguous():
+        raise ValueError("Trellis c_tmp is not contiguous")
+    if int(c_tmp.data_ptr()) % 16:
+        raise ValueError("Trellis c_tmp address is not 16-byte aligned")
+    if c_tmp.numel() < required:
+        raise ValueError(
+            f"Trellis c_tmp has {c_tmp.numel()} elements, fewer than the "
+            f"{required} the selected launch requires"
+        )
+
+
 def _run_dense_op(
     plan_handle: int,
     x: torch.Tensor,
@@ -287,6 +315,7 @@ def _run_dense_op(
     from b12x.moe._shared.kernels.w4a16.kernel import execution
     from b12x.moe._shared.kernels.w4a16.kernel.types import _W4A16GemmLaunch
 
+    _validate_dense_c_tmp(c_tmp, x.device, state.c_tmp_elements)
     launch = _W4A16GemmLaunch(kernel=state.launch.kernel, c_tmp=c_tmp)
     with torch.cuda.device(x.device):
         return execution._run_trellis256_dense_current_device(
@@ -307,14 +336,34 @@ def _run_dense_op(
         )
 
 
-def _fake_out_features(plan_handle: int, svh: torch.Tensor) -> int:
+_IN_PLACE_OP = "b12x::trellis_dense_run"
+_FUNCTIONAL_OP = "b12x::trellis_dense_run_functional"
+_SCRATCH_MUTATED = (
+    "c_tmp",
+    "gemm_output",
+    "rotated_f16",
+    "input_f16",
+    "rotated_compute",
+    "gemm_output_f16",
+    "output_f16",
+)
+
+
+def _fake_out_features(plan_handle: int, svh: torch.Tensor, op_name: str) -> int:
     plan = validate_fake_plan_handle(
-        plan_handle, "gemm.trellis_linear", op_name="b12x::trellis_dense_run"
+        plan_handle, "gemm.trellis_linear", op_name=op_name
     )
     return plan.query.out_features if plan is not None else svh.shape[0]
 
 
-@torch.library.custom_op("b12x::trellis_dense_run", mutates_args=("c_tmp", "output"))
+def _fake_dense_output(x: torch.Tensor, out_features: int) -> torch.Tensor:
+    return torch.empty((x.shape[0], out_features), dtype=x.dtype, device=x.device)
+
+
+@torch.library.custom_op(
+    _IN_PLACE_OP,
+    mutates_args=("c_tmp", "output", *_SCRATCH_MUTATED[1:]),
+)
 def _trellis_dense_run(
     x: torch.Tensor,
     trellis: torch.Tensor,
@@ -327,6 +376,12 @@ def _trellis_dense_run(
     output: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
+    gemm_output: torch.Tensor | None = None,
+    rotated_f16: torch.Tensor | None = None,
+    input_f16: torch.Tensor | None = None,
+    rotated_compute: torch.Tensor | None = None,
+    gemm_output_f16: torch.Tensor | None = None,
+    output_f16: torch.Tensor | None = None,
 ) -> None:
     _run_dense_op(
         plan_handle,
@@ -340,6 +395,12 @@ def _trellis_dense_run(
         c_tmp,
         execution_lut,
         output=output,
+        gemm_output=gemm_output,
+        rotated_f16=rotated_f16,
+        input_f16=input_f16,
+        rotated_compute=rotated_compute,
+        gemm_output_f16=gemm_output_f16,
+        output_f16=output_f16,
     )
 
 
@@ -356,14 +417,18 @@ def _trellis_dense_run_fake(
     output: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
+    gemm_output: torch.Tensor | None = None,
+    rotated_f16: torch.Tensor | None = None,
+    input_f16: torch.Tensor | None = None,
+    rotated_compute: torch.Tensor | None = None,
+    gemm_output_f16: torch.Tensor | None = None,
+    output_f16: torch.Tensor | None = None,
 ) -> None:
-    validate_fake_plan_handle(
-        plan_handle, "gemm.trellis_linear", op_name="b12x::trellis_dense_run"
-    )
+    validate_fake_plan_handle(plan_handle, "gemm.trellis_linear", op_name=_IN_PLACE_OP)
     return None
 
 
-@torch.library.custom_op("b12x::trellis_dense_run_functional", mutates_args=("c_tmp",))
+@torch.library.custom_op(_FUNCTIONAL_OP, mutates_args=_SCRATCH_MUTATED)
 def _trellis_dense_run_functional(
     x: torch.Tensor,
     trellis: torch.Tensor,
@@ -375,6 +440,12 @@ def _trellis_dense_run_functional(
     c_tmp: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
+    gemm_output: torch.Tensor | None = None,
+    rotated_f16: torch.Tensor | None = None,
+    input_f16: torch.Tensor | None = None,
+    rotated_compute: torch.Tensor | None = None,
+    gemm_output_f16: torch.Tensor | None = None,
+    output_f16: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _run_dense_op(
         plan_handle,
@@ -387,6 +458,12 @@ def _trellis_dense_run_functional(
         workspace,
         c_tmp,
         execution_lut,
+        gemm_output=gemm_output,
+        rotated_f16=rotated_f16,
+        input_f16=input_f16,
+        rotated_compute=rotated_compute,
+        gemm_output_f16=gemm_output_f16,
+        output_f16=output_f16,
     )
 
 
@@ -402,177 +479,14 @@ def _trellis_dense_run_functional_fake(
     c_tmp: torch.Tensor,
     execution_lut: torch.Tensor | None,
     plan_handle: int,
+    gemm_output: torch.Tensor | None = None,
+    rotated_f16: torch.Tensor | None = None,
+    input_f16: torch.Tensor | None = None,
+    rotated_compute: torch.Tensor | None = None,
+    gemm_output_f16: torch.Tensor | None = None,
+    output_f16: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    out_features = _fake_out_features(plan_handle, svh)
-    return torch.empty((x.shape[0], out_features), dtype=x.dtype, device=x.device)
-
-
-@torch.library.custom_op(
-    "b12x::trellis_dense_run_workspace",
-    mutates_args=(
-        "c_tmp",
-        "output",
-        "gemm_output",
-        "rotated_f16",
-        "input_f16",
-        "rotated_compute",
-        "gemm_output_f16",
-        "output_f16",
-    ),
-)
-def _trellis_dense_run_workspace(
-    x: torch.Tensor,
-    trellis: torch.Tensor,
-    suh: torch.Tensor,
-    svh: torch.Tensor,
-    scale: torch.Tensor,
-    global_scale: torch.Tensor,
-    workspace: torch.Tensor,
-    c_tmp: torch.Tensor,
-    output: torch.Tensor,
-    gemm_output: torch.Tensor,
-    rotated_f16: torch.Tensor,
-    input_f16: torch.Tensor,
-    rotated_compute: torch.Tensor,
-    gemm_output_f16: torch.Tensor,
-    output_f16: torch.Tensor,
-    execution_lut: torch.Tensor | None,
-    plan_handle: int,
-) -> None:
-    _run_dense_op(
-        plan_handle,
-        x,
-        trellis,
-        suh,
-        svh,
-        scale,
-        global_scale,
-        workspace,
-        c_tmp,
-        execution_lut,
-        output=output,
-        gemm_output=gemm_output,
-        rotated_f16=rotated_f16,
-        input_f16=input_f16,
-        rotated_compute=rotated_compute,
-        gemm_output_f16=gemm_output_f16,
-        output_f16=output_f16,
-    )
-
-
-@_trellis_dense_run_workspace.register_fake
-def _trellis_dense_run_workspace_fake(
-    x: torch.Tensor,
-    trellis: torch.Tensor,
-    suh: torch.Tensor,
-    svh: torch.Tensor,
-    scale: torch.Tensor,
-    global_scale: torch.Tensor,
-    workspace: torch.Tensor,
-    c_tmp: torch.Tensor,
-    output: torch.Tensor,
-    gemm_output: torch.Tensor,
-    rotated_f16: torch.Tensor,
-    input_f16: torch.Tensor,
-    rotated_compute: torch.Tensor,
-    gemm_output_f16: torch.Tensor,
-    output_f16: torch.Tensor,
-    execution_lut: torch.Tensor | None,
-    plan_handle: int,
-) -> None:
-    validate_fake_plan_handle(
-        plan_handle, "gemm.trellis_linear", op_name="b12x::trellis_dense_run"
-    )
-    return None
-
-
-@torch.library.custom_op(
-    "b12x::trellis_dense_run_functional_workspace",
-    mutates_args=(
-        "c_tmp",
-        "gemm_output",
-        "rotated_f16",
-        "input_f16",
-        "rotated_compute",
-        "gemm_output_f16",
-        "output_f16",
-    ),
-)
-def _trellis_dense_run_functional_workspace(
-    x: torch.Tensor,
-    trellis: torch.Tensor,
-    suh: torch.Tensor,
-    svh: torch.Tensor,
-    scale: torch.Tensor,
-    global_scale: torch.Tensor,
-    workspace: torch.Tensor,
-    c_tmp: torch.Tensor,
-    gemm_output: torch.Tensor,
-    rotated_f16: torch.Tensor,
-    input_f16: torch.Tensor,
-    rotated_compute: torch.Tensor,
-    gemm_output_f16: torch.Tensor,
-    output_f16: torch.Tensor,
-    execution_lut: torch.Tensor | None,
-    plan_handle: int,
-) -> torch.Tensor:
-    return _run_dense_op(
-        plan_handle,
-        x,
-        trellis,
-        suh,
-        svh,
-        scale,
-        global_scale,
-        workspace,
-        c_tmp,
-        execution_lut,
-        gemm_output=gemm_output,
-        rotated_f16=rotated_f16,
-        input_f16=input_f16,
-        rotated_compute=rotated_compute,
-        gemm_output_f16=gemm_output_f16,
-        output_f16=output_f16,
-    )
-
-
-@_trellis_dense_run_functional_workspace.register_fake
-def _trellis_dense_run_functional_workspace_fake(
-    x: torch.Tensor,
-    trellis: torch.Tensor,
-    suh: torch.Tensor,
-    svh: torch.Tensor,
-    scale: torch.Tensor,
-    global_scale: torch.Tensor,
-    workspace: torch.Tensor,
-    c_tmp: torch.Tensor,
-    gemm_output: torch.Tensor,
-    rotated_f16: torch.Tensor,
-    input_f16: torch.Tensor,
-    rotated_compute: torch.Tensor,
-    gemm_output_f16: torch.Tensor,
-    output_f16: torch.Tensor,
-    execution_lut: torch.Tensor | None,
-    plan_handle: int,
-) -> torch.Tensor:
-    out_features = _fake_out_features(plan_handle, svh)
-    return torch.empty((x.shape[0], out_features), dtype=x.dtype, device=x.device)
-
-
-def _empty_dense_scratch(
-    name: str, x: torch.Tensor, query: TrellisQuery
-) -> torch.Tensor:
-    compute_dtype = getattr(torch, query.compute_dtype)
-    if name in ("gemm_output", "gemm_output_f16", "output_f16"):
-        shape = (x.shape[0], query.out_features)
-    else:
-        shape = (x.shape[0], query.in_features)
-    dtype = (
-        torch.float16
-        if name in ("input_f16", "rotated_f16", "gemm_output_f16", "output_f16")
-        else compute_dtype
-    )
-    return torch.empty(shape, dtype=dtype, device=x.device)
+    return _fake_dense_output(x, _fake_out_features(plan_handle, svh, _FUNCTIONAL_OP))
 
 
 def _emit_dense(
@@ -595,6 +509,8 @@ def _emit_dense(
         state.weight.global_scale,
         state.weight.workspace,
     )
+    # Unprovided scratch buffers stay None; the eager chain allocates them
+    # unless a CUDA graph is being captured, where it fails closed.
     scratch = {
         "gemm_output": gemm_output,
         "rotated_f16": rotated_f16,
@@ -603,39 +519,6 @@ def _emit_dense(
         "gemm_output_f16": gemm_output_f16,
         "output_f16": output_f16,
     }
-    if any(getattr(state.query, f"{name}_provided") for name in scratch):
-        for name, value in tuple(scratch.items()):
-            if value is None:
-                scratch[name] = _empty_dense_scratch(name, x, state.query)
-        if output is None:
-            return _trellis_dense_run_functional_workspace(
-                x,
-                *weight_tensors,
-                state.launch.c_tmp,
-                scratch["gemm_output"],
-                scratch["rotated_f16"],
-                scratch["input_f16"],
-                scratch["rotated_compute"],
-                scratch["gemm_output_f16"],
-                scratch["output_f16"],
-                state.execution_lut,
-                plan_handle,
-            )
-        _trellis_dense_run_workspace(
-            x,
-            *weight_tensors,
-            state.launch.c_tmp,
-            output,
-            scratch["gemm_output"],
-            scratch["rotated_f16"],
-            scratch["input_f16"],
-            scratch["rotated_compute"],
-            scratch["gemm_output_f16"],
-            scratch["output_f16"],
-            state.execution_lut,
-            plan_handle,
-        )
-        return output
     if output is None:
         return _trellis_dense_run_functional(
             x,
@@ -643,6 +526,7 @@ def _emit_dense(
             state.launch.c_tmp,
             state.execution_lut,
             plan_handle,
+            **scratch,
         )
     _trellis_dense_run(
         x,
@@ -651,6 +535,7 @@ def _emit_dense(
         output,
         state.execution_lut,
         plan_handle,
+        **scratch,
     )
     return output
 
@@ -821,6 +706,7 @@ def plan(
             grid_cap=device.identity.sm_count * int(programs["gemm"].blocks_per_sm),
             c_tmp_owner=c_tmp_owner,
             plan_handle=current_plan().handle,
+            c_tmp_elements=elements,
         )
 
     return Plan(
