@@ -20,7 +20,6 @@ The example stubs ``torch.cuda.device`` and
 
 from __future__ import annotations
 
-import contextlib
 from types import SimpleNamespace
 
 import torch
@@ -35,8 +34,25 @@ from b12x.preparation.types import _Prepared
 K, N, M = 128, 128, 4
 
 
+class _NoopCudaDevice:
+    """Type-preserving no-op replacement for torch.cuda.device.
+
+    torch.cuda._utils checks isinstance(device, torch.cuda.device); a lambda
+    replacement makes that internal probe raise TypeError during Dynamo tracing.
+    """
+
+    def __init__(self, _device: object) -> None:
+        pass
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+
 def main() -> None:
-    torch.cuda.device = lambda _device: contextlib.nullcontext()
+    torch.cuda.device = _NoopCudaDevice
     torch.cuda.is_current_stream_capturing = lambda: False
     with FakeTensorMode(allow_non_fake_inputs=True):
 
