@@ -674,14 +674,16 @@ def test_partial_caller_buffers_trace_without_allocations(
             assert result.dtype == torch.float16, op_name
 
 
-def _reject_dense_c_tmp(monkeypatch: pytest.MonkeyPatch, c_tmp: torch.Tensor) -> None:
+def _reject_dense_c_tmp(
+    monkeypatch: pytest.MonkeyPatch, c_tmp: torch.Tensor, *, device: str = "cpu"
+) -> None:
     calls = []
     monkeypatch.setattr(
         execution,
         "_run_trellis256_dense_current_device",
         lambda *args, **kwargs: calls.append(kwargs),
     )
-    case = _prepared_case(device="cpu")
+    case = _prepared_case(device=device)
     monkeypatch.setattr(
         trellis_preparation,
         "require_prepared",
@@ -732,8 +734,11 @@ def test_dense_op_rejects_c_tmp_on_wrong_device_before_launch(
 ) -> None:
     if not torch.cuda.is_available():
         pytest.skip("the CPU fixture cannot place x on a different device than c_tmp")
-    case = _prepared_case(device="cuda")
-    _reject_dense_c_tmp(monkeypatch, torch.zeros(64, dtype=torch.float32, device="cpu"))
+    _reject_dense_c_tmp(
+        monkeypatch,
+        torch.zeros(64, dtype=torch.float32, device="cpu"),
+        device="cuda",
+    )
 
 
 @pytest.mark.parametrize(
@@ -799,6 +804,8 @@ def test_dense_compiled_caller_buffers_match_eager_and_cuda_graph(
         weight,
         max_rows=m,
         input_dtype=x.dtype,
+        output_mode="provided",
+        c_tmp_mode="provided",
         hadamard_128=identity_hadamard,
         gemm_output_provided=True,
         rotated_f16_provided=True,
